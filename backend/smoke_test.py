@@ -1438,6 +1438,30 @@ def run():
         _cfg.fraud_dispute_count = _orig_dc
     check("risk-flags is staff-only (buyer forbidden)",
           client.get("/api/admin/risk-flags", headers=hdr(buyer)).status_code == 403)
+    # Reused-image rule: the same uploaded photo attached to two published listings
+    # is flagged (the crop-triage duplicate signal surfaced in the risk panel).
+    shared_img = client.post("/api/media/upload", headers=hdr(farmer),
+                             files=[("file", ("crop.png", b"\x89PNG\r\n\x1a\n" + b"\x07" * 64,
+                                              "image/png"))]).json()["object_key"]
+
+    def _open_listing_with(price):
+        lid = client.post("/api/listings", headers=hdr(farmer), json={
+            "commodity_id": paddy["id"], "grade_spec_id": grade_id, "total_qty": 50,
+            "min_order_qty": 1, "asking_price": price, "mandal_id": mandal_id,
+            "harvest_year": 2026}).json()["id"]
+        client.post(f"/api/listings/{lid}/media", headers=hdr(farmer),
+                    json={"object_key": shared_img, "media_type": "image"})
+        for n in range(2):  # publish needs 3 images; two sample fillers
+            client.post(f"/api/listings/{lid}/media", headers=hdr(farmer),
+                        json={"object_key": f"sample/reuse-{lid}-{n}.svg", "media_type": "image"})
+        client.post(f"/api/listings/{lid}/publish", headers=hdr(farmer))
+        return lid
+
+    _open_listing_with(20)
+    _open_listing_with(21)
+    rf3 = client.get("/api/admin/risk-flags", headers=hdr(superadmin)).json()
+    check("reused-image rule flags listings sharing a photo",
+          sum(1 for f in rf3["flags"] if f["type"] == "reused_image") >= 2)
 
     print("\n== Web-push subscription registry (gated on VAPID) ==")
     vk = client.get("/api/push/vapid-key").json()

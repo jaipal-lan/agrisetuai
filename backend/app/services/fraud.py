@@ -16,9 +16,9 @@ from app.core.config import settings
 from app.core.money import money
 from app.models.catalog import Commodity
 from app.models.common import OrderStatus as S
-from app.models.marketplace import Listing
+from app.models.marketplace import Listing, ListingMedia
 from app.models.order import Order
-from app.models.support import Dispute
+from app.models.support import Dispute, MediaObject
 from app.models.user import FarmerProfile, User
 
 _SEV_RANK = {"high": 0, "medium": 1, "low": 2}
@@ -62,7 +62,7 @@ def _unverified_high_value(db: Session) -> list[dict]:
         if value >= threshold:
             flags.append({
                 "type": "unverified_high_value", "severity": "medium",
-                "entity_type": "listing", "entity_id": ls.id, "public_id": ls.public_id,
+                "entity_type": "listing", "entity_id": ls.id, "public_id": f"listing #{ls.id}",
                 "label": _name(db, ls.seller_id),
                 "reasons": [f"Unverified seller with ₹{value} of open stock listed"],
             })
@@ -94,11 +94,56 @@ def _price_outliers(db: Session) -> list[dict]:
                 direction = "far below" if p < med else "far above"
                 flags.append({
                     "type": "price_outlier", "severity": "low",
-                    "entity_type": "listing", "entity_id": ls.id, "public_id": ls.public_id,
+                    "entity_type": "listing", "entity_id": ls.id, "public_id": f"listing #{ls.id}",
                     "label": _name(db, ls.seller_id),
                     "reasons": [f"₹{money(p)}/{unit} is {direction} the ₹{money(med)}/{unit} "
                                 f"median for {cname}"],
                 })
+    return flags
+
+
+def _reused_images(db: Session) -> list[dict]:
+    """Open listings that share the same photo (by image checksum) — a stock-photo
+    or copied-listing smell. Reuses the checksums the media layer already stores;
+    cross-seller reuse is treated as more suspicious than one seller re-listing."""
+    open_listings = {ls.id: ls for ls in db.scalars(select(Listing).where(Listing.status == "open"))}
+    if not open_listings:
+        return []
+    media = list(db.scalars(
+        select(ListingMedia).where(ListingMedia.listing_id.in_(list(open_listings.keys())))))
+    # Resolve each image's checksum: ListingMedia.checksum if set, else the
+    # MediaObject registered under the same object_key.
+    need = [m.object_key for m in media if not m.checksum]
+    by_key: dict[str, str] = {}
+    if need:
+        for mo in db.scalars(select(MediaObject).where(MediaObject.object_key.in_(need))):
+            if mo.checksum:
+                by_key[mo.object_key] = mo.checksum
+
+    checksum_listings: dict[str, set[int]] = {}
+    for m in media:
+        cs = m.checksum or by_key.get(m.object_key)
+        if cs:
+            checksum_listings.setdefault(cs, set()).add(m.listing_id)
+
+    cross_seller: dict[int, bool] = {}
+    for lids in checksum_listings.values():
+        if len(lids) < 2:
+            continue
+        sellers = {open_listings[lid].seller_id for lid in lids}
+        for lid in lids:
+            cross_seller[lid] = cross_seller.get(lid, False) or (len(sellers) > 1)
+
+    flags = []
+    for lid, cross in cross_seller.items():
+        ls = open_listings[lid]
+        flags.append({
+            "type": "reused_image", "severity": "medium" if cross else "low",
+            "entity_type": "listing", "entity_id": ls.id, "public_id": f"listing #{ls.id}",
+            "label": _name(db, ls.seller_id),
+            "reasons": ["Listing photo is reused on other listings"
+                        + (" by different sellers" if cross else "")],
+        })
     return flags
 
 
@@ -123,7 +168,7 @@ def _dispute_abuse(db: Session) -> list[dict]:
 def scan(db: Session) -> dict:
     """Run all rules and return flags (most severe first) plus a summary."""
     flags = (_self_dealing(db) + _unverified_high_value(db)
-             + _price_outliers(db) + _dispute_abuse(db))
+             + _price_outliers(db) + _reused_images(db) + _dispute_abuse(db))
     flags.sort(key=lambda f: _SEV_RANK.get(f["severity"], 9))
     by_severity = {"high": 0, "medium": 0, "low": 0}
     by_type: dict[str, int] = {}
