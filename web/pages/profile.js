@@ -49,6 +49,33 @@ export default function Profile() {
     router.push("/");
   }
 
+  async function downloadMyData() {
+    setErr(null);
+    try {
+      const data = await api("/auth/me/export");
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "kissansetu-my-data.json";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (e) { setErr(e.message); }
+  }
+
+  const [deleting, setDeleting] = useState(false);
+  async function deleteMyAccount() {
+    if (!window.confirm(t("pf_delete_confirm"))) return;
+    setDeleting(true); setErr(null);
+    try {
+      await api("/auth/me/delete", { method: "POST", body: { confirm: true } });
+      logout();
+      router.push("/");
+    } catch (e) { setErr(e.message); setDeleting(false); }
+  }
+
   const langLabel = { te: "తెలుగు", en: "English", hi: "हिन्दी" }[lang] || lang;
 
   const Row = ({ label, children }) => (
@@ -147,6 +174,16 @@ export default function Profile() {
         <Link href="/dashboard" className="btn ghost">{t("pf_my_dashboard")}</Link>
         <button className="danger" onClick={doLogout}>{t("logout")}</button>
       </div>
+
+      <h2>{t("pf_privacy")}</h2>
+      <p className="muted" style={{ fontSize: 13 }}>{t("pf_privacy_help")}</p>
+      <div className="row">
+        <button className="ghost" onClick={downloadMyData}>{t("pf_export_data")}</button>
+        <button className="danger" onClick={deleteMyAccount} disabled={deleting}>
+          {deleting ? t("pf_deleting") : t("pf_delete_account")}
+        </button>
+      </div>
+      <p className="muted" style={{ fontSize: 12, marginTop: 6 }}>{t("pf_delete_note")}</p>
     </div>
   );
 }

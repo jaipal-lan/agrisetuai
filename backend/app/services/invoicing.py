@@ -46,6 +46,36 @@ def format_number(seq: int, fy: str) -> str:
     return f"{settings.invoice_number_prefix}/{fy}/{seq}"
 
 
+def tax_breakdown(db: Session, order) -> dict:
+    """Split the quote's GST (charged on platform services; produce is exempt) into
+    CGST+SGST (intra-state) or IGST (inter-state) by comparing the buyer's state with
+    the operator's. Returns amounts as strings plus the place of supply."""
+    from app.core.money import money
+    from app.models.user import User
+
+    q = order.quote or {}
+    tax = money(q.get("tax", "0"))
+    buyer = db.get(User, order.buyer_id)
+    buyer_state = (getattr(buyer, "state", None) or "").strip()
+    op_state = (settings.operator_state_name or "").strip()
+    # Intra-state when the buyer is in the operator's state (or state unknown — the
+    # operator defaults to charging within its own state).
+    intra = (not buyer_state) or (buyer_state.lower() == op_state.lower())
+    if intra:
+        half = money(tax / 2)
+        out = {"cgst": str(half), "sgst": str(money(tax - half)), "igst": "0.00"}
+    else:
+        out = {"cgst": "0.00", "sgst": "0.00", "igst": str(tax)}
+    out.update({
+        "tax_total": str(tax),
+        "place_of_supply": buyer_state or op_state,
+        "intra_state": intra,
+        "operator_state": op_state,
+        "service_gst_rate": settings.service_gst_rate,
+    })
+    return out
+
+
 def get_or_create_order_invoice(db: Session, order) -> Invoice:
     """Return the order's invoice, creating (and numbering) it on first call.
 
@@ -65,6 +95,7 @@ def get_or_create_order_invoice(db: Session, order) -> Invoice:
         order_id=order.id,
         buyer_id=order.buyer_id,
         amount=order.buyer_total,
+        meta={"tax": tax_breakdown(db, order)},
     )
     db.add(inv)
     db.flush()

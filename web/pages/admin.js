@@ -1,6 +1,7 @@
 import Link from "next/link";
 import { useEffect, useState } from "react";
 
+import { BarList, TrendLine } from "../components/Charts";
 import MapView from "../components/MapView";
 import { absUrl, api, downloadCsv, getUser } from "../lib/api";
 import { usePoll } from "../lib/hooks";
@@ -50,6 +51,8 @@ export default function Admin() {
   const [newCarrier, setNewCarrier] = useState({ name: "", code: "", contact_phone: "" });
   const [reports, setReports] = useState(null);
   const [ops, setOps] = useState(null);
+  const [series, setSeries] = useState(null);
+  const [risk, setRisk] = useState(null);
   const [range, setRange] = useState({ from: "", to: "" });
   const [kyc, setKyc] = useState([]);
   const [ann, setAnn] = useState({ title: "", body: "", audience: "all" });
@@ -134,9 +137,14 @@ export default function Admin() {
   async function loadReports() {
     try {
       const qs = rangeQS();
-      const [rep, op] = await Promise.all([api(`/admin/reports${qs}`), api(`/admin/ops-report${qs}`)]);
+      const [rep, op, ser, rsk] = await Promise.all([
+        api(`/admin/reports${qs}`), api(`/admin/ops-report${qs}`), api("/admin/gmv-series?days=30"),
+        api("/admin/risk-flags"),
+      ]);
       setReports(rep);
       setOps(op);
+      setSeries(ser);
+      setRisk(rsk);
     } catch (e) {
       setErr(e.message);
     }
@@ -535,6 +543,47 @@ export default function Admin() {
         </div>
       </div>
 
+      {risk && (
+        <>
+          <h2>
+            {t("adm_risk_title")}{" "}
+            {risk.count > 0 && (
+              <span className="badge" style={{ background: "var(--amber-600)", color: "#fff" }}>{risk.count}</span>
+            )}
+          </h2>
+          <p className="muted" style={{ marginTop: 0 }}>{t("adm_risk_sub")}</p>
+          {risk.count === 0 ? (
+            <p className="muted">{t("adm_risk_none")}</p>
+          ) : (
+            <div style={{ overflowX: "auto" }}>
+              <table>
+                <thead>
+                  <tr>
+                    <th>{t("adm_risk_severity")}</th><th>{t("adm_risk_type")}</th>
+                    <th>{t("adm_risk_entity")}</th><th>{t("adm_risk_reason")}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {risk.flags.map((f, i) => (
+                    <tr key={`${f.type}-${f.entity_id}-${i}`}>
+                      <td>
+                        <span className="badge" style={{
+                          background: f.severity === "high" ? "var(--amber-600)" : "var(--line)",
+                          color: f.severity === "high" ? "#fff" : "var(--ink)",
+                        }}>{t(`adm_risk_sev_${f.severity}`)}</span>
+                      </td>
+                      <td>{t(`adm_risk_t_${f.type}`)}</td>
+                      <td>{f.public_id || f.label || `${f.entity_type}#${f.entity_id}`}</td>
+                      <td className="muted">{(f.reasons || []).join("; ")}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </>
+      )}
+
       {reports && (
         <>
           <div className="between">
@@ -544,6 +593,20 @@ export default function Admin() {
               {t("ea_download_csv")}
             </button>
           </div>
+          {series && (
+            <div className="grid">
+              <div className="card">
+                <h3 style={{ fontSize: 15, marginTop: 0 }}>{t("adm_gmv_trend")}</h3>
+                <TrendLine compact unit="₹" emptyText={t("adm_no_data")}
+                  series={series.series.map((p) => ({ label: p.date, value: p.gmv }))} />
+              </div>
+              <div className="card">
+                <h3 style={{ fontSize: 15, marginTop: 0 }}>{t("adm_orders_trend")}</h3>
+                <TrendLine emptyText={t("adm_no_data")}
+                  series={series.series.map((p) => ({ label: p.date, value: p.orders }))} />
+              </div>
+            </div>
+          )}
           <div className="grid">
             {[[t("adm_by_commodity"), reports.by_commodity], [t("adm_by_state"), reports.by_state],
               [t("adm_by_mandal"), reports.by_mandal], [t("adm_by_agent"), reports.by_agent]].map(([title, rows]) => (
@@ -551,7 +614,7 @@ export default function Admin() {
                 <h3 style={{ fontSize: 15 }}>{title}</h3>
                 {rows.length === 0 ? <p className="muted">{t("adm_no_data")}</p> : (
                   <>
-                    <BarChart unit="₹" data={rows.slice(0, 8).map((r) => ({ label: r.key, value: Number(r.gmv) }))} />
+                    <BarList unit="₹" compact data={rows.slice(0, 8).map((r) => ({ label: r.key, value: Number(r.gmv) }))} />
                     <table style={{ marginTop: 8 }}>
                       <thead><tr><th></th><th>{t("adm_gmv")}</th><th>{t("adm_orders")}</th></tr></thead>
                       <tbody>
@@ -1078,23 +1141,6 @@ function MoqRow({ c, onSave }) {
 }
 
 // Lightweight inline horizontal bar chart (no chart library).
-function BarChart({ data, unit = "" }) {
-  const max = Math.max(1, ...data.map((d) => d.value || 0));
-  return (
-    <div style={{ display: "grid", gap: 6 }}>
-      {data.map((d) => (
-        <div key={d.label} className="row" style={{ gap: 8, alignItems: "center" }}>
-          <span className="muted" style={{ width: 110, fontSize: 12, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{d.label}</span>
-          <div style={{ flex: 1, background: "var(--line, #e5e7eb)", borderRadius: 4, height: 14, minWidth: 40 }}>
-            <div style={{ width: `${Math.round((d.value / max) * 100)}%`, background: "var(--green-600, #16a34a)", height: "100%", borderRadius: 4 }} />
-          </div>
-          <span style={{ width: 72, textAlign: "right", fontSize: 12 }}>{unit}{d.value}</span>
-        </div>
-      ))}
-    </div>
-  );
-}
-
 // Finance: farmer withdrawal requests — approve (disburses their accrued payouts)
 // or reject.
 function WithdrawalsAdmin() {
@@ -1204,7 +1250,7 @@ function BarcodeTracking({ me }) {
       {stats && stats.total > 0 && (
         <div className="card">
           <h3 style={{ marginTop: 0 }}>{t("adm_bags_by_status")}</h3>
-          <BarChart data={[
+          <BarList data={[
             { label: t("adm_created"), value: stats.created }, { label: t("adm_picked_up"), value: stats.picked_up },
             { label: t("adm_at_collection"), value: stats.at_collection }, { label: t("adm_in_transit"), value: stats.in_transit },
             { label: t("adm_delivered"), value: stats.delivered },

@@ -1,4 +1,4 @@
-from sqlalchemy import ForeignKey, Integer, String, Text
+from sqlalchemy import Boolean, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
@@ -17,3 +17,8 @@ class Review(Base, TimestampMixin):
     subject_id: Mapped[int] = mapped_column(Integer, index=True)  # user id or carrier id
     rating: Mapped[int] = mapped_column(Integer)  # 1..5
     comment: Mapped[str | None] = mapped_column(Text)
+    # Moderation: ops can hide an abusive/spam review. Hidden reviews are excluded
+    # from public aggregates and listings but kept for audit.
+    hidden: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    moderation_note: Mapped[str | None] = mapped_column(String(300))
+    moderated_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"))

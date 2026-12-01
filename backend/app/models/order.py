@@ -79,6 +79,31 @@ class OrderStatusEvent(Base):
     order: Mapped[Order] = relationship(back_populates="status_events")
 
 
+class ReturnRequest(Base, TimestampMixin):
+    """A reverse-logistics pickup raised when a defect is reported on an order whose
+    commodity requires the goods back before a refund releases (dry staples). For
+    perishables the policy is refund-only and no ReturnRequest is created.
+
+    status: requested -> pickup_scheduled -> picked_up -> received -> closed
+    (or `waived` when ops decide the goods needn't come back). The refund on a
+    return_required order releases only once status reaches `received`."""
+
+    __tablename__ = "return_requests"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    order_id: Mapped[int] = mapped_column(ForeignKey("orders.id"), index=True)
+    dispute_id: Mapped[int | None] = mapped_column(ForeignKey("disputes.id"))
+    buyer_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    reason_code: Mapped[str | None] = mapped_column(String(40))
+    status: Mapped[str] = mapped_column(String(20), default="requested", index=True)
+    pickup_address: Mapped[dict | None] = mapped_column(JSON)
+    carrier_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
+    evidence: Mapped[dict | None] = mapped_column(JSON)
+    note: Mapped[str | None] = mapped_column(Text)
+    picked_up_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    received_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
 class Inspection(Base, TimestampMixin):
     __tablename__ = "inspections"
 
@@ -178,3 +203,21 @@ class ShipmentEvent(Base):
     at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
     shipment: Mapped[Shipment] = relationship(back_populates="events")
+
+
+class ShipmentLocation(Base):
+    """A single courier GPS breadcrumb for an in-flight shipment.
+
+    Shipment.last_lat/last_lng always hold the latest position (for live view);
+    this table keeps the ordered trail behind it, so a delivery's route can be
+    replayed and disputes ("it never arrived") can be checked against history.
+    Writes are throttled (see transport.post_location) so the trail stays bounded.
+    """
+
+    __tablename__ = "shipment_locations"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    shipment_id: Mapped[int] = mapped_column(ForeignKey("shipments.id"), index=True)
+    lat: Mapped[float] = mapped_column(Numeric(9, 6))
+    lng: Mapped[float] = mapped_column(Numeric(9, 6))
+    at: Mapped[datetime] = mapped_column(DateTime(timezone=True))

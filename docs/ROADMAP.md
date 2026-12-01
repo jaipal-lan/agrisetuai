@@ -61,10 +61,14 @@ Ordered by dependency and PRD risk-gating.
       original quote legs and absorbs sub-paisa rounding into the largest leg so
       the ledger stays balanced to the paisa.
 - [x] Dispute workflow + support tickets; refund ledger paths.
-- [ ] Media uploads (object storage, signed URLs, type/size + malware scan).
-      (Local media router + optional ClamAV scan exist; object storage + signed
-      URLs still to wire for production.)
-- [x] Rate limiting on OTP; session revocation (token_version). Fraud checks TBD.
+- [x] Media uploads (object storage, signed URLs, type/size + malware scan).
+      Cloudinary object storage (permanent CDN URLs) with signed authenticated
+      URLs for private KYC/ID docs (+ local `/media/secure` signed-token route);
+      type allowlist, per-type size caps, always-on magic-byte sniff, and an
+      optional clamd (CLAMAV_HOST) malware scan on every upload.
+- [x] Rate limiting on OTP; session revocation (token_version). Rule-based fraud/risk
+      flags for staff (`services/fraud.py`, `GET /admin/risk-flags`, admin "Risk & fraud"
+      panel): self-dealing, unverified high-value listings, price outliers, dispute abuse.
 
 ### Phase C — payments for real
 - [ ] Marketplace-capable provider (split settlement, seller payouts, webhooks).
@@ -76,11 +80,17 @@ Ordered by dependency and PRD risk-gating.
       `/logistics/*`). Default `haversine` provider computes `route_km` from mandal
       centroids × `road_distance_factor`; confirm-quote resolves distance
       server-side (origin = produce mandal, destination = buyer mandal) unless an
-      explicit override is passed. The quote records `route_km_source`. Swap in an
-      external maps/routing provider behind `route_km_between` without touching
-      pricing/order code.
-- [ ] Carrier assignment, milestone tracking fallback (no false GPS promises).
-- [ ] Mandal dashboards, agent performance, logistics control tower.
+      explicit override is passed. The quote records `route_km_source`. A real
+      maps/routing provider (OSRM / Google / Mapbox) is wired behind
+      `route_km_between`, gated on `distance_provider` + its credential: it returns
+      actual road distance and fails back to haversine → default on any error, so
+      pricing/order code is untouched. Successful lookups are cached per mandal pair.
+- [x] Carrier auto-assignment (`services/dispatch.py`: eligibility + rating/load
+      ranking; `POST /orders/{id}/auto-assign-courier`, `/logistics/carriers/suggest`),
+      plus manual assign and milestone tracking (shipment events, no false GPS promises).
+- [x] Logistics control tower (`/logistics/control-tower` + `/control-tower` page:
+      pipeline, awaiting-courier w/ suggestions, in-transit GPS freshness, exceptions,
+      carrier load). Mandal/role dashboards + charts shipped; agent performance in admin.
 
 ### Phase E — AI advisory (controlled, parallel)
 - [x] Crop triage returning **likelihoods with uncertainty**, not diagnosis
@@ -94,6 +104,28 @@ Ordered by dependency and PRD risk-gating.
 Food-business licensing (FSSAI), packaged-goods labelling, pesticide advisory,
 organic claims, APMC/e-NAM market-access rules, payment/escrow structure,
 consumer-protection terms, privacy/data-protection. None of these are code tasks.
+
+## Gap closures (2026-11-25)
+
+Five product/compliance gaps found in a flow review, now closed (smoke 545):
+- **Stuck reservations** — scheduler sweeps auto-cancel unpaid orders (releasing
+  reserved stock), and expire stale listings/RFQs/offers
+  (`order_payment_timeout_hours`, `listing_stale_days`, `rfq_stale_days`).
+- **DPDP Act** — self-service `GET /auth/me/export` (data portability) and
+  `POST /auth/me/delete` (erasure: anonymise PII, revoke sessions, keep financial
+  rows). Profile UI + te/en/hi.
+- **Reverse logistics** — a defect on a dry staple opens a `ReturnRequest`; the
+  refund is blocked until the goods are received/waived (perishables are
+  refund-only). `app/services/returns.py`, `app/api/returns.py`, transport UI.
+- **GST** — invoice carries HSN/SAC + CGST/SGST/IGST split by place of supply;
+  **gated** TCS (§52) + TDS (§194-O) withholding at settlement (off by default —
+  confirm with a CA before enabling; see the Tax-Compliance-Blueprint).
+- **Trust** — review moderation (hide excludes from aggregates) + seller
+  reliability metric + buyer refund visibility on the order page.
+
+Still a deliberate non-goal: a multi-item cart — each inspected lot is its own
+order, so a cart would fight the inspection/settlement model. Web-push for the PWA
+is optional; email (gated SMTP) was added as the off-app channel alongside WhatsApp.
 
 ## Known simplifications in the current build
 - Payment provider is a mock with the same idempotent, ledger-backed shape as a

@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import logging
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.models.support import Notification
@@ -204,6 +204,128 @@ def auto_accept_delivered_orders(db: Session) -> int:
     return accepted
 
 
+def expire_unpaid_orders(db: Session) -> int:
+    """Cancel orders that reserve stock but never get paid, and release that stock.
+
+    An order sits in a pre-payment state (provisional / confirmed / payment-pending)
+    holding a farmer's reserved quantity. If the buyer goes silent, the reservation
+    would never free up. After order_payment_timeout_hours in such a state the order
+    is cancelled and the stock returned. Settled/paid/in-fulfilment orders are never
+    touched. Returns the number cancelled. Never raises on a single bad order."""
+    from datetime import timedelta
+
+    from app.core.config import settings
+    from app.models.common import OrderStatus as S
+    from app.models.common import ensure_aware, utcnow
+    from app.models.order import Order, OrderStatusEvent
+    from app.services import audit, inventory
+    from app.services.state_machine import transition
+
+    hours = settings.order_payment_timeout_hours
+    if not hours or hours <= 0:
+        return 0
+    pre_payment = [str(s) for s in (S.PROVISIONAL_AGREEMENT, S.CONFIRMED, S.PAYMENT_PENDING)]
+    now = utcnow()
+    cancelled = 0
+    for order in db.scalars(select(Order).where(Order.status.in_(pre_payment))):
+        entered = db.scalar(select(func.max(OrderStatusEvent.at)).where(
+            OrderStatusEvent.order_id == order.id,
+            OrderStatusEvent.to_status == str(order.status),
+        ))
+        anchor = ensure_aware(entered) or ensure_aware(order.created_at)
+        if anchor is None or (now - anchor) < timedelta(hours=hours):
+            continue
+        try:
+            transition(db, order, S.CANCELLED, actor_id=None, reason_code="auto_expired_unpaid")
+            inventory.release_reserved(db, order)
+            audit.record(db, actor_id=None, action="order.auto_expire", object_type="order",
+                         object_id=order.public_id, reason="unpaid_timeout")
+            db.commit()
+            cancelled += 1
+        except Exception:
+            db.rollback()
+            log.exception("auto-expire failed for order %s", order.public_id)
+    return cancelled
+
+
+def expire_stale_listings(db: Session) -> int:
+    """Mark OPEN listings untouched for listing_stale_days as EXPIRED so dormant
+    produce drops out of search. Reserved/sold quantity is held by orders, not the
+    listing's status, so expiring never strands stock. Returns the number expired."""
+    from datetime import timedelta
+
+    from app.core.config import settings
+    from app.models.common import ListingStatus, ensure_aware, utcnow
+    from app.models.marketplace import Listing
+
+    days = settings.listing_stale_days
+    if not days or days <= 0:
+        return 0
+    cutoff = utcnow() - timedelta(days=days)
+    n = 0
+    for lst in db.scalars(select(Listing).where(Listing.status == str(ListingStatus.OPEN))):
+        ts = ensure_aware(lst.updated_at) or ensure_aware(lst.created_at)
+        if ts and ts < cutoff:
+            lst.status = str(ListingStatus.EXPIRED)
+            n += 1
+    if n:
+        db.commit()
+    return n
+
+
+def expire_stale_rfqs(db: Session) -> int:
+    """Mark OPEN buyer requests older than rfq_stale_days (or past their needed-by
+    date) as EXPIRED so they stop soliciting offers. Returns the number expired."""
+    from datetime import date, timedelta
+
+    from app.core.config import settings
+    from app.models.common import RFQStatus, ensure_aware, utcnow
+    from app.models.marketplace import RFQ, RfqComment
+
+    days = settings.rfq_stale_days
+    if not days or days <= 0:
+        return 0
+    now = utcnow()
+    cutoff = now - timedelta(days=days)
+    n = 0
+    for rfq in db.scalars(select(RFQ).where(RFQ.status == str(RFQStatus.OPEN))):
+        created = ensure_aware(rfq.created_at)
+        past_needed = False
+        if rfq.needed_by:
+            try:
+                past_needed = date.fromisoformat(rfq.needed_by) < now.date()
+            except ValueError:
+                pass
+        if (created and created < cutoff) or past_needed:
+            rfq.status = str(RFQStatus.EXPIRED)
+            db.add(RfqComment(rfq_id=rfq.id, author_id=None, is_system=True,
+                              body="Request expired — no longer open for offers."))
+            n += 1
+    if n:
+        db.commit()
+    return n
+
+
+def expire_stale_offers(db: Session) -> int:
+    """Flip OPEN negotiation offers whose latest version has lapsed to EXPIRED, so a
+    stale offer never lingers as actionable. (Accept/counter already expire lazily on
+    touch; this sweeps the ones nobody touches.) Returns the number expired."""
+    from app.models.common import OfferStatus, ensure_aware, utcnow
+    from app.models.marketplace import Offer
+
+    now = utcnow()
+    n = 0
+    for offer in db.scalars(select(Offer).where(Offer.status == str(OfferStatus.OPEN))):
+        latest = max(offer.versions, key=lambda v: v.version_no, default=None)
+        exp = ensure_aware(latest.expires_at) if latest else None
+        if exp and exp < now:
+            offer.status = str(OfferStatus.EXPIRED)
+            n += 1
+    if n:
+        db.commit()
+    return n
+
+
 def run_scheduled_jobs(db: Session, *, force_prices: bool = False) -> dict:
     """Run every scheduled job once and return a report."""
     from app.models.common import utcnow
@@ -212,9 +334,15 @@ def run_scheduled_jobs(db: Session, *, force_prices: bool = False) -> dict:
     meeting_reminders = raise_meeting_reminders(db)
     rfq_escalations = escalate_stale_rfqs(db)
     auto_accepts = auto_accept_delivered_orders(db)
+    expired_orders = expire_unpaid_orders(db)
+    expired_listings = expire_stale_listings(db)
+    expired_rfqs = expire_stale_rfqs(db)
+    expired_offers = expire_stale_offers(db)
     return {"ran_at": utcnow().isoformat(), "digests_sent": digests,
             "prices_refreshed": prices, "meeting_reminders": meeting_reminders,
-            "rfq_escalations": rfq_escalations, "auto_accepted_orders": auto_accepts}
+            "rfq_escalations": rfq_escalations, "auto_accepted_orders": auto_accepts,
+            "expired_unpaid_orders": expired_orders, "expired_listings": expired_listings,
+            "expired_rfqs": expired_rfqs, "expired_offers": expired_offers}
 
 
 async def _loop(interval: int) -> None:
@@ -238,8 +366,7 @@ async def _loop(interval: int) -> None:
         first = False
         try:
             result = await asyncio.to_thread(_once)
-            if any((result["digests_sent"], result["prices_refreshed"],
-                    result["meeting_reminders"], result["rfq_escalations"])):
+            if any(v for k, v in result.items() if k != "ran_at"):
                 log.info("scheduler: %s", result)
         except Exception:  # never let the loop die on a transient error
             log.exception("scheduled job run failed")

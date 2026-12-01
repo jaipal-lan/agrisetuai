@@ -200,6 +200,8 @@ async def _store_evidence(db: Session, owner_id: int, upload: UploadFile) -> str
     raw = await upload.read()
     if len(raw) > settings.media_max_bytes:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Evidence file is too large.")
+    from app.api.media import validate_bytes
+    validate_bytes(raw, ctype)
     ext = _ALLOWED[ctype]
     fname = f"{public_id('REG', 10).lower()}.{ext}"
     # KYC evidence is PRIVATE: Cloudinary authenticated (signed URL), else local
@@ -812,6 +814,137 @@ def logout(user: User = Depends(get_current_user), db: Session = Depends(get_db)
     audit.record(db, actor_id=user.id, action="auth.logout", object_type="user", object_id=user.id)
     db.commit()
     return {"ok": True, "revoked": True}
+
+
+# --- DPDP Act 2023: data portability (export) + right to erasure (delete) --------
+
+@router.get("/me/export")
+def export_my_data(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Download a machine-readable copy of the account's own data (DPDP right to
+    access / data portability). Returns profile, addresses, orders, offers,
+    requests, reviews, consents, notifications and payout history for this user —
+    nothing about other people."""
+    from app.models.account import SavedAddress
+    from app.models.finance import Invoice, Payout, WithdrawalRequest
+    from app.models.marketplace import RFQ, Offer
+    from app.models.order import Order
+    from app.models.review import Review
+
+    def _rows(stmt):
+        return [
+            {c.name: (v.isoformat() if hasattr(v, "isoformat") else v)
+             for c in r.__table__.columns if (v := getattr(r, c.name)) is not None}
+            for r in db.scalars(stmt)
+        ]
+
+    data = {
+        "exported_at": utcnow().isoformat(),
+        "account": self_user(user),
+        "addresses": _rows(select(SavedAddress).where(SavedAddress.user_id == user.id)),
+        "orders": _rows(select(Order).where(or_(Order.buyer_id == user.id, Order.seller_id == user.id))),
+        "offers": _rows(select(Offer).where(or_(Offer.buyer_id == user.id, Offer.seller_id == user.id))),
+        "requests": _rows(select(RFQ).where(RFQ.buyer_id == user.id)),
+        "reviews": _rows(select(Review).where(Review.author_id == user.id)),
+        "consents": _rows(select(ConsentRecord).where(ConsentRecord.user_id == user.id)),
+        "notifications": _rows(select(Notification).where(Notification.user_id == user.id)),
+        "payouts": _rows(select(Payout).where(Payout.seller_id == user.id)),
+        "withdrawals": _rows(select(WithdrawalRequest).where(WithdrawalRequest.farmer_id == user.id)),
+        "invoices": _rows(select(Invoice).where(Invoice.buyer_id == user.id)),
+    }
+    audit.record(db, actor_id=user.id, action="account.export", object_type="user", object_id=user.id)
+    db.commit()
+    return data
+
+
+class DeleteAccountBody(BaseModel):
+    confirm: bool = False
+    reason: str | None = None
+
+
+# Order states where money/goods are still in motion — deletion is blocked until
+# these resolve, so we never orphan an open transaction.
+_ACTIVE_ORDER_STATES = {
+    "provisional_agreement", "inspection_assigned", "inspection_in_progress",
+    "inspection_pass", "inspection_hold", "inspection_fail", "buyer_approval_pending",
+    "confirmed", "payment_pending", "paid", "packing", "ready_for_pickup",
+    "picked_up", "in_transit", "out_for_delivery", "delivery_failed",
+    "delivered_pending_acceptance", "completed", "disputed", "partially_refunded",
+}
+
+
+@router.post("/me/delete")
+def delete_my_account(body: DeleteAccountBody, user: User = Depends(get_current_user),
+                      db: Session = Depends(get_db)):
+    """Self-service account erasure (DPDP right to erasure). Anonymises personal
+    data and revokes all sessions. Financial and audit records are retained (legal
+    obligation) but no longer identify a person. Blocked while the account has an
+    in-flight order or an unresolved payout/withdrawal, so no open transaction is
+    orphaned — resolve those first."""
+    from app.core.money import money
+    from app.models.finance import Payout, WithdrawalRequest
+    from app.models.order import Order
+
+    if not body.confirm:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST,
+                            "Set confirm=true to delete your account. This cannot be undone.")
+
+    active = db.scalar(
+        select(Order).where(
+            or_(Order.buyer_id == user.id, Order.seller_id == user.id),
+            Order.status.in_(list(_ACTIVE_ORDER_STATES)),
+        ).limit(1)
+    )
+    if active is not None:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "You still have an order in progress. Please wait for it to complete, be "
+            "cancelled or refunded before deleting your account.",
+        )
+    pending_payout = money(0)
+    for p in db.scalars(select(Payout).where(Payout.seller_id == user.id, Payout.status == "pending")):
+        pending_payout += money(p.amount)
+    pending_wd = db.scalar(select(WithdrawalRequest).where(
+        WithdrawalRequest.farmer_id == user.id, WithdrawalRequest.status == "requested").limit(1))
+    if pending_payout > money(0) or pending_wd is not None:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "You have money awaiting payout. Please withdraw your balance before deleting your account.",
+        )
+
+    stamp = utcnow().isoformat()
+    # Anonymise PII; keep the row (and its id) for financial/audit integrity.
+    user.name = "Deleted user"
+    user.first_name = None
+    user.last_name = None
+    user.email = None
+    user.phone = f"deleted:{user.id}"
+    user.password_hash = None
+    user.avatar_object_key = None
+    user.district = None
+    user.state = None
+    user.pincode = None
+    user.aadhaar = None
+    user.pan = None
+    user.id_documents = []
+    user.status = "deleted"
+    user.deleted_at = stamp
+    user.deletion_requested_at = user.deletion_requested_at or stamp
+    user.token_version = int(user.token_version or 0) + 1  # revoke all sessions
+
+    # Scrub profile PII where present.
+    if user.farmer_profile:
+        user.farmer_profile.village = None
+        user.farmer_profile.pickup_point = None
+        user.farmer_profile.payout_beneficiary_ref = None
+    if user.buyer_profile:
+        user.buyer_profile.billing = None
+        user.buyer_profile.delivery_zones = None
+
+    db.add(ConsentRecord(user_id=user.id, kind="erasure", granted=True, version="1"))
+    audit.record(db, actor_id=user.id, action="account.delete", object_type="user",
+                 object_id=user.id, reason=body.reason)
+    db.commit()
+    return {"ok": True, "deleted": True}
 
 
 @router.get("/notifications")

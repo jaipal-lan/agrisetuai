@@ -22,7 +22,7 @@ from app.models.marketplace import Listing, Offer, RFQ
 from app.models.order import Inspection, Order
 from app.models.support import Dispute, SupportTicket
 from app.models.user import AgentProfile, BuyerProfile, FarmerProfile, Organisation, User
-from app.services import audit, kyc, ledger, notify
+from app.services import audit, fraud, kyc, ledger, notify
 from app.services.ledger import Leg
 
 router = APIRouter(prefix="/admin", tags=["admin"])
@@ -150,6 +150,42 @@ def reports(from_: str | None = Query(None, alias="from"), to: str | None = None
             user=Depends(_staff), db: Session = Depends(get_db)):
     start, end = _parse_window(from_, to)
     return {**_compute_reports(db, start, end), "from": from_, "to": to}
+
+
+# States at/after PAID — revenue-recognised trades (same basis as _compute_reports).
+_PAID_STATES = [S.PAID, S.PACKING, S.READY_FOR_PICKUP, S.PICKED_UP, S.IN_TRANSIT,
+                S.OUT_FOR_DELIVERY, S.DELIVERED_PENDING_ACCEPTANCE, S.COMPLETED, S.SETTLED]
+
+
+@router.get("/gmv-series")
+def gmv_series(days: int = Query(30, ge=7, le=180),
+               user=Depends(_staff), db: Session = Depends(get_db)):
+    """Daily GMV + order count for the last `days` days (PAID-or-beyond trades),
+    for the dashboard trend charts. Zero-filled so every day has a point."""
+    today = datetime.now(timezone.utc).date()
+    start_date = today - timedelta(days=days - 1)
+    start_dt = datetime(start_date.year, start_date.month, start_date.day, tzinfo=timezone.utc)
+    buckets = {start_date + timedelta(days=i): {"gmv": 0.0, "orders": 0} for i in range(days)}
+
+    for o in db.scalars(select(Order).where(Order.status.in_(_PAID_STATES), Order.created_at >= start_dt)):
+        d = o.created_at.date() if o.created_at else None
+        if d not in buckets:
+            continue
+        t = o.accepted_terms or {}
+        buckets[d]["gmv"] += float(t.get("price_per_unit", 0)) * float(t.get("quantity", 0))
+        buckets[d]["orders"] += 1
+
+    series = [{"date": d.isoformat(), "gmv": str(money(v["gmv"])), "orders": v["orders"]}
+              for d, v in sorted(buckets.items())]
+    return {"days": days, "series": series}
+
+
+@router.get("/risk-flags")
+def risk_flags(user=Depends(_staff), db: Session = Depends(get_db)):
+    """Rule-based fraud/risk signals for staff review (self-dealing, unverified
+    high-value listings, price outliers, dispute abuse). Advisory only — nothing is
+    auto-blocked. See services/fraud.py."""
+    return fraud.scan(db)
 
 
 @router.get("/reports.csv")

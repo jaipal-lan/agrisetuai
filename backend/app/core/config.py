@@ -42,13 +42,33 @@ class Settings(BaseSettings):
     cloudinary_cloud_name: str = ""
     cloudinary_api_key: str = ""
     cloudinary_api_secret: str = ""
+    # Optional malware scanning via a ClamAV daemon (clamd). When CLAMAV_HOST is
+    # set, every upload is streamed to clamd (INSTREAM) before it is stored; a
+    # positive detection is rejected. Unset = disabled (dev/sandbox default). The
+    # magic-byte sniff in media.py is the always-on gate regardless of this.
+    clamav_host: str = ""
+    clamav_port: int = 3310
 
     # Logistics / routing. "haversine" computes straight-line distance between
-    # mandal coordinates and scales it by road_distance_factor; swap in an
-    # external maps/routing provider later behind the same distance service.
+    # mandal coordinates and scales it by road_distance_factor (dev default).
+    # Set distance_provider to a real routing engine — "osrm" | "google" |
+    # "mapbox" — plus its credential below to get actual road distance (the
+    # road_distance_factor is NOT applied then). Any provider error falls back to
+    # haversine, then to default_route_km, so a quote is always produced.
     distance_provider: str = "haversine"
     road_distance_factor: float = 1.3
     default_route_km: float = 40.0
+    osrm_base_url: str = ""          # e.g. https://router.project-osrm.org (self-host for prod)
+    google_maps_api_key: str = ""
+    mapbox_token: str = ""
+    route_api_timeout_seconds: int = 8
+
+    # Fraud / risk rules (staff /admin/risk-flags). Rule-based, tunable, no ML.
+    fraud_highvalue_inr: float = 200000.0   # unverified seller open-stock value that flags
+    fraud_dispute_count: int = 3            # disputes opened by one account before flagging
+    fraud_price_low_mult: float = 0.4       # listing < this × commodity median price = outlier
+    fraud_price_high_mult: float = 2.5      # listing > this × commodity median price = outlier
+    fraud_price_min_peers: int = 3          # minimum peer listings before judging an outlier
 
     # SMS provider: "console" logs the OTP (dev/sandbox). Real gateways plug in by
     # setting SMS_PROVIDER + the keys below: "2factor" (India, uses sms_api_key;
@@ -106,6 +126,17 @@ class Settings(BaseSettings):
     # or "gupshup" (real BSP; also needs whatsapp_enabled + the keys above).
     # Switch to "gupshup" once real WhatsApp Business credentials are in place.
     whatsapp_provider: str = "mock"
+
+    # Email (SMTP) for transactional alerts to users who have an email on file.
+    # Gated: nothing is sent unless email_enabled is true AND smtp_host is set (so
+    # dev/tests never send mail). Mirrors the same transactional events as WhatsApp.
+    email_enabled: bool = False
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_user: str = ""
+    smtp_password: str = ""
+    smtp_use_tls: bool = True
+    email_from: str = "KissanSetu <no-reply@kissansetu.in>"
 
     # --- Brand & operating entity (appears on every invoice/receipt) ----------
     # KissanSetu is the application/brand; Lanciere Technologies is the company
@@ -202,6 +233,32 @@ class Settings(BaseSettings):
     # so tests and plain dev runs are unaffected); set >0 seconds to enable it.
     # The job can always be run on demand via POST /api/admin/scheduler/run.
     scheduler_interval_seconds: int = 0
+
+    # --- Auto-expiry sweeps (scheduler). 0 disables that sweep. ----------------
+    # An order that reserves a farmer's stock but never gets paid (buyer accepted
+    # an offer, got a quote, then went silent) would otherwise lock that stock
+    # forever. After this many hours in a pre-payment state the order is cancelled
+    # and its reserved quantity is released back to the listing.
+    order_payment_timeout_hours: int = 48
+    # An OPEN listing untouched for this long is marked EXPIRED (drops out of
+    # search; the farmer can re-publish). Does not touch reserved/sold stock.
+    listing_stale_days: int = 60
+    # An OPEN buyer request (RFQ) older than this, or past its needed-by date, is
+    # marked EXPIRED so it stops soliciting offers.
+    rfq_stale_days: int = 30
+
+    # --- Tax / GST on the invoice (confirm rates + applicability with a CA before
+    # enabling the withholding legs; see KissanSetu-Tax-Compliance-Blueprint). ---
+    # Operator's place of supply. Used to decide CGST+SGST (intra-state, buyer in
+    # the same state) vs IGST (inter-state) on the GST-bearing service-fee line.
+    operator_state_code: str = "36"           # GST state code (36 = Telangana)
+    operator_state_name: str = "Telangana"    # matched against the buyer's state
+    # GST Section 52 TCS by the e-commerce operator on net taxable supplies, and
+    # Section 194-O income-tax TDS on gross sales to the seller. Both default to 0
+    # (no withholding) so behaviour is unchanged until a CA confirms they apply —
+    # produce is largely GST-exempt. Set >0 (percent) to switch the ledger legs on.
+    tcs_gst_rate: float = 0.0
+    tds_194o_rate: float = 0.0
 
     @property
     def effective_secret(self) -> str:

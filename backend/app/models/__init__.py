@@ -28,8 +28,10 @@ from app.models.order import (
     OrderLine,
     OrderStatusEvent,
     Package,
+    ReturnRequest,
     Shipment,
     ShipmentEvent,
+    ShipmentLocation,
 )
 from app.models.prices import MarketPrice
 from app.models.account import PayoutAccount, SavedAddress
@@ -82,6 +84,7 @@ __all__ = [
     "OrderLine",
     "OrderStatusEvent",
     "Package",
+    "ReturnRequest",
     "Shipment",
     "ShipmentEvent",
     "PricingRule",

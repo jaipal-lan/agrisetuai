@@ -10,8 +10,9 @@ from app.core.database import get_db
 from app.core.deps import get_current_user
 from app.core.ids import public_id
 from app.core.security import verify_media_token
+from app.core import filetype
 from app.models.support import MediaObject
-from app.services import audit, storage
+from app.services import antivirus, audit, storage
 
 # Local on-disk prefix for PRIVATE files (KYC / ID docs). The public /media/file
 # route refuses this prefix, so private files are only reachable via /media/secure
@@ -68,6 +69,26 @@ def _media_type(ctype: str) -> str:
     return "image"
 
 
+def validate_bytes(raw: bytes, ctype: str) -> None:
+    """Shared upload gate used by /media/upload and registration-evidence upload.
+
+    1) Magic-byte sniff (always on): the real bytes must match the declared type,
+       so a spoofed Content-Type can't smuggle in a different file.
+    2) Malware scan (only when CLAMAV_HOST is set): a positive detection is
+       rejected; an unreachable scanner fails open (see services/antivirus.py).
+    Raises HTTPException(400) on failure. Caller must already have enforced the
+    type allowlist and size limit.
+    """
+    if not filetype.sniff_ok(ctype, raw):
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            "File contents don't match its type. Please upload a genuine file.",
+        )
+    clean, detail = antivirus.scan(raw)
+    if not clean:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "This file failed a malware scan.")
+
+
 @router.post("/upload")
 async def upload(
     file: UploadFile = File(...),
@@ -89,6 +110,7 @@ async def upload(
     limit = settings.media_video_max_bytes if ctype.startswith("video/") else settings.media_max_bytes
     if len(raw) > limit:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "File too large")
+    validate_bytes(raw, ctype)
     ext = _ALLOWED[ctype]
     fname = f"{public_id('MED', 10).lower()}.{ext}"
     # Prefer Cloudinary (permanent CDN URL); fall back to local disk for dev.
@@ -126,7 +148,7 @@ async def upload(
         "checksum": hashlib.sha256(raw).hexdigest(),
         "size_bytes": len(raw),
         "content_type": ctype,
-        "note": "Pilot stores files on local disk. Swap for signed object-storage URLs in production.",
+        "storage": "cloudinary" if storage.configured() else "local",
     }
 
 

@@ -23,10 +23,12 @@ from app.models.order import (
     Package,
     Shipment,
     ShipmentEvent,
+    ShipmentLocation,
 )
 from app.services import audit
 from app.services import inventory
 from app.services import ledger
+from app.services import notify
 from app.services.ledger import Leg
 from app.services.state_machine import InvalidTransition, transition
 
@@ -65,7 +67,7 @@ def _require_party(order: Order, user, *, buyer=False, seller=False, transport=F
     raise HTTPException(status.HTTP_403_FORBIDDEN, "Not permitted for this order")
 
 
-def _order_json(order: Order, db: Session, viewer=None, invoice_number=None) -> dict:
+def _order_json(order: Order, db: Session, viewer=None, invoice_number=None, detail=True) -> dict:
     inspections = db.scalars(
         select(Inspection).where(Inspection.order_id == order.id).order_by(Inspection.id)
     )
@@ -143,6 +145,36 @@ def _order_json(order: Order, db: Session, viewer=None, invoice_number=None) -> 
                 "seconds_left": max(0, seconds_left),
                 "can_report_defect": seconds_left > 0,
             }
+
+    # Refund + return details are single-order concerns; skip the extra queries on
+    # the orders-list hot path (detail=False).
+    if not detail:
+        return out
+
+    # Refund visibility: the buyer (and staff) can see what has been refunded and
+    # how much of the order remains refundable, so a refund never happens silently.
+    from app.models.finance import Refund as _Refund
+    refunds = list(db.scalars(select(_Refund).where(_Refund.order_id == order.id).order_by(_Refund.id)))
+    if refunds:
+        refunded = money(0)
+        for r in refunds:
+            refunded += money(r.amount)
+        out["refunds"] = [
+            {"amount": str(r.amount), "reason_code": r.reason_code, "status": r.status,
+             "at": r.created_at.isoformat() if r.created_at else None}
+            for r in refunds
+        ]
+        out["refunded_total"] = str(refunded)
+        if order.buyer_total is not None:
+            out["refundable_remaining"] = str(money(order.buyer_total) - refunded)
+
+    # Open reverse-pickup (return) on this order, if any — buyer and staff see its state.
+    from app.services import returns as _returns
+    rr = _returns.active_return_for_order(db, order)
+    if rr is not None:
+        out["return_request"] = {"id": rr.id, "status": rr.status,
+                                 "picked_up_at": rr.picked_up_at.isoformat() if rr.picked_up_at else None,
+                                 "received_at": rr.received_at.isoformat() if rr.received_at else None}
     return out
 
 
@@ -167,7 +199,7 @@ def my_orders(user=Depends(get_current_user), db: Session = Depends(get_db)):
             select(Invoice.order_id, Invoice.number).where(Invoice.order_id.in_(ids))
         ):
             nums[oid] = number
-    return [_order_json(o, db, user, nums.get(o.id)) for o in rows]
+    return [_order_json(o, db, user, nums.get(o.id), detail=False) for o in rows]
 
 
 @router.get("/{order_id}")
@@ -319,6 +351,8 @@ def _render_order_invoice(order: Order, db: Session, *, invoice_number: str) -> 
     from app.models.user import User
     from app.services.invoice_pdf import build_invoice_pdf
 
+    from app.services.invoicing import tax_breakdown
+
     terms = order.accepted_terms or {}
     commodity = db.get(Commodity, terms.get("commodity_id")) if terms.get("commodity_id") else None
     buyer = db.get(User, order.buyer_id)
@@ -330,6 +364,8 @@ def _render_order_invoice(order: Order, db: Session, *, invoice_number: str) -> 
         commodity_name=commodity.name if commodity else "Produce",
         paid=order.status in _PAID_STATES,
         invoice_number=invoice_number,
+        hsn_code=(commodity.hsn_code if commodity else None),
+        tax_split=tax_breakdown(db, order),
     )
 
 
@@ -831,6 +867,40 @@ class AssignCourier(BaseModel):
     vehicle_class: str | None = None
 
 
+class AutoAssignCourier(BaseModel):
+    vehicle_class: str | None = None
+
+
+def _can_assign_courier(user, order) -> bool:
+    staff = user.role in (Role.FIELD_LEADER, Role.FIELD_MANAGER, Role.SUPERADMIN, Role.TRANSPORT)
+    return staff or user.id == order.buyer_id
+
+
+def _apply_courier(db: Session, order, carrier, vehicle_class, actor_id, *, auto: bool):
+    """Upsert the order's shipment and pin it to `carrier` (no commit).
+
+    Shared by manual assign and auto-assign so both take exactly the same code
+    path (shipment creation, name snapshot, audit)."""
+    if not carrier or not carrier.active:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Carrier not available")
+    if carrier.kyc_status != "verified":
+        raise HTTPException(status.HTTP_409_CONFLICT, "Carrier KYC not verified")
+    shipment = db.scalar(select(Shipment).where(Shipment.order_id == order.id))
+    if shipment is None:
+        shipment = Shipment(public_id=gen_shipment(), order_id=order.id, status="assigned")
+        db.add(shipment)
+        db.flush()
+    shipment.courier_id = carrier.id
+    shipment.courier_name = carrier.name
+    if vehicle_class:
+        shipment.vehicle_class = vehicle_class
+    audit.record(db, actor_id=actor_id,
+                 action="shipment.auto_assign_courier" if auto else "shipment.assign_courier",
+                 object_type="order", object_id=order.public_id,
+                 new_values={"courier": carrier.code, "auto": auto})
+    return shipment
+
+
 @router.post("/{order_id}/assign-courier")
 def assign_courier(
     order_id: int,
@@ -846,29 +916,43 @@ def assign_courier(
     from app.models.carrier import Carrier
 
     order = _get_order(order_id, db)
-    staff = user.role in (Role.FIELD_LEADER, Role.SUPERADMIN, Role.TRANSPORT)
-    if not staff and user.id != order.buyer_id:
+    if not _can_assign_courier(user, order):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Only the buyer or staff can assign a courier")
     carrier = db.get(Carrier, body.courier_id)
-    if not carrier or not carrier.active:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Carrier not available")
-    if carrier.kyc_status != "verified":
-        raise HTTPException(status.HTTP_409_CONFLICT, "Carrier KYC not verified")
-
-    shipment = db.scalar(select(Shipment).where(Shipment.order_id == order.id))
-    if shipment is None:
-        shipment = Shipment(public_id=gen_shipment(), order_id=order.id, status="assigned")
-        db.add(shipment)
-        db.flush()
-    shipment.courier_id = carrier.id
-    shipment.courier_name = carrier.name
-    if body.vehicle_class:
-        shipment.vehicle_class = body.vehicle_class
-    audit.record(db, actor_id=user.id, action="shipment.assign_courier", object_type="order",
-                 object_id=order.public_id, new_values={"courier": carrier.code})
+    shipment = _apply_courier(db, order, carrier, body.vehicle_class, user.id, auto=False)
     db.commit()
     return {"order": _order_json(order, db, user), "shipment_id": shipment.public_id,
             "courier": carrier.name}
+
+
+@router.post("/{order_id}/auto-assign-courier")
+def auto_assign_courier(
+    order_id: int,
+    body: AutoAssignCourier,
+    user=Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Pick the best eligible tied-up carrier for this order automatically and
+    assign it. Chooses by serviceability + vehicle class, ranked by rating then
+    lightest current load. Returns the chosen carrier and the alternatives
+    considered (so ops can see why), or 409 when no carrier qualifies."""
+    from app.services import dispatch
+
+    order = _get_order(order_id, db)
+    if not _can_assign_courier(user, order):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Only the buyer or staff can assign a courier")
+    ranked = dispatch.suggest(db, order, body.vehicle_class)
+    chosen = next((r for r in ranked if r["eligible"]), None)
+    if not chosen:
+        raise HTTPException(status.HTTP_409_CONFLICT,
+                            "No eligible carrier for this route. Onboard/verify a carrier that serves the destination.")
+    from app.models.carrier import Carrier
+    carrier = db.get(Carrier, chosen["carrier_id"])
+    shipment = _apply_courier(db, order, carrier, body.vehicle_class, user.id, auto=True)
+    db.commit()
+    return {"order": _order_json(order, db, user), "shipment_id": shipment.public_id,
+            "courier": carrier.name, "chosen": chosen,
+            "alternatives": [r for r in ranked if r["carrier_id"] != chosen["carrier_id"]][:5]}
 
 
 # The buyer-facing delivery journey (shipment-centric milestones).
@@ -1060,6 +1144,30 @@ _SHIP_FLOW = {
     # warehouse and wait for the buyer to reschedule or pick up.
     "failed_delivery": S.DELIVERY_FAILED,
 }
+
+
+@router.get("/{order_id}/location-history")
+def location_history(order_id: int, limit: int = 500, user=Depends(get_current_user),
+                     db: Session = Depends(get_db)):
+    """The courier's persisted GPS breadcrumb trail for this order (oldest→newest),
+    for replaying the delivery route or checking a 'never arrived' dispute. Visible
+    to the order's buyer/seller, the assigned courier, and staff."""
+    order = _get_order(order_id, db)
+    _require_party(order, user, transport=True)
+    shipment = db.scalar(select(Shipment).where(Shipment.order_id == order.id))
+    if shipment is None:
+        return {"order_id": order.id, "public_id": order.public_id, "points": []}
+    limit = max(1, min(limit, 2000))
+    rows = list(db.scalars(
+        select(ShipmentLocation).where(ShipmentLocation.shipment_id == shipment.id)
+        .order_by(ShipmentLocation.id.desc()).limit(limit)))
+    rows.reverse()  # return oldest→newest for a drawable path
+    return {
+        "order_id": order.id,
+        "public_id": order.public_id,
+        "points": [{"lat": float(p.lat), "lng": float(p.lng),
+                    "at": p.at.isoformat() if p.at else None} for p in rows],
+    }
 
 
 class ShipEvent(BaseModel):
@@ -1325,17 +1433,40 @@ def report_defect(order_id: int, body: DefectReportBody,
         evidence=evidence,
     )
     db.add(d)
+    db.flush()  # assign d.id so a return pickup can reference the dispute
     # DISPUTED freezes the order: the acceptance/auto-accept path requires
     # DELIVERED_PENDING_ACCEPTANCE, so the seller payout cannot release while the
     # claim is open. (The transition alerts both parties; staff see it in the queue.)
     _safe_transition(db, order, S.DISPUTED, actor_id=user.id, reason_code="defect_on_delivery")
+
+    # Reverse logistics: for a return-required (staple) order, open a pickup task so
+    # the goods come back before any refund releases. Perishables are refund-only
+    # and open no pickup. Ops/transport are alerted.
+    from app.services import returns as returns_svc
+    rr = returns_svc.open_return_for_dispute(db, order, d, reason_code=body.issue_type)
+    if rr is not None:
+        from app.core.rbac import Role
+        from app.models.user import User as _User
+        for staff in db.scalars(select(_User).where(_User.role.in_([
+            str(Role.FIELD_MANAGER), str(Role.FIELD_LEADER), str(Role.TRANSPORT)]))):
+            try:
+                notify.send(db, user_id=staff.id, title="Return pickup needed",
+                            body=f"Order {order.public_id}: arrange collection of the returned goods.",
+                            object_type="order", object_id=order.public_id)
+            except Exception:
+                pass
+
     audit.record(db, actor_id=user.id, action="order.report_defect", object_type="order",
                  object_id=order.public_id, reason=body.issue_type,
-                 new_values={"dispute": d.public_id, "media_count": len(media)})
+                 new_values={"dispute": d.public_id, "media_count": len(media),
+                             "return_required": rr is not None})
     db.commit()
     db.refresh(d)
     out = _order_json(order, db, user)
     out["dispute"] = {"public_id": d.public_id, "status": d.status}
+    out["return_required"] = rr is not None
+    if rr is not None:
+        out["return_request"] = {"id": rr.id, "status": rr.status}
     return out
 
 

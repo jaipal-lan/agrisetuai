@@ -32,9 +32,12 @@ def _money(v) -> str:
 
 def build_invoice_pdf(*, order, buyer_name: str, seller_name: str,
                       commodity_name: str, paid: bool,
-                      invoice_number: str | None = None) -> bytes:
+                      invoice_number: str | None = None,
+                      hsn_code: str | None = None,
+                      tax_split: dict | None = None) -> bytes:
     q = order.quote or {}
     t = order.accepted_terms or {}
+    tax_split = tax_split or {}
 
     pdf = FPDF(unit="mm", format="A4")
     pdf.set_auto_page_break(auto=True, margin=15)
@@ -114,7 +117,10 @@ def build_invoice_pdf(*, order, buyer_name: str, seller_name: str,
     qty = t.get("quantity", 0)
     unit = t.get("unit", "kg")
     ppu = t.get("price_per_unit", 0)
-    pdf.cell(80, 8, _safe(commodity_name or "Produce"), border=1)
+    item_label = commodity_name or "Produce"
+    if hsn_code:
+        item_label = f"{item_label} (HSN {hsn_code})"
+    pdf.cell(80, 8, _safe(item_label), border=1)
     pdf.cell(35, 8, f"{_safe(qty)} {_safe(unit)}", border=1, align="R")
     pdf.cell(35, 8, _money(ppu), border=1, align="R")
     pdf.cell(0, 8, _money(q.get("product_value", 0)), border=1, align="R",
@@ -135,15 +141,25 @@ def build_invoice_pdf(*, order, buyer_name: str, seller_name: str,
     if float(q.get("transport_charge", 0) or 0):
         row("Transport", q.get("transport_charge", 0))
     if float(q.get("service_fee", 0) or 0):
-        row("Service fee", q.get("service_fee", 0))
+        row("Service fee (SAC 9961)", q.get("service_fee", 0))
     if float(q.get("tax", 0) or 0):
-        # GST is charged on platform services (not the exempt produce). Labelled
-        # GST when the operator is GST-registered; the amount is the quote's tax.
+        # GST is charged on platform services (not the exempt produce). When the
+        # operator is GST-registered, split into CGST+SGST (intra-state) or IGST
+        # (inter-state) by place of supply; else a generic "Tax" line.
         if settings.operator_gstin:
-            tax_label = f"GST ({settings.service_gst_rate:g}%)" if settings.service_gst_rate else "GST"
+            rate = settings.service_gst_rate
+            half = f"{rate / 2:g}%" if rate else ""
+            igst = float(tax_split.get("igst", 0) or 0)
+            cgst = float(tax_split.get("cgst", 0) or 0)
+            if igst and not cgst:
+                row(f"IGST ({rate:g}%)" if rate else "IGST", tax_split.get("igst", 0))
+            elif cgst or tax_split.get("sgst"):
+                row(f"CGST ({half})" if half else "CGST", tax_split.get("cgst", 0))
+                row(f"SGST ({half})" if half else "SGST", tax_split.get("sgst", 0))
+            else:
+                row(f"GST ({rate:g}%)" if rate else "GST", q.get("tax", 0))
         else:
-            tax_label = "Tax"
-        row(tax_label, q.get("tax", 0))
+            row("Tax", q.get("tax", 0))
     pdf.ln(1)
     row("Buyer pays", q.get("buyer_total", order.buyer_total or 0), bold=True, big=True)
 
@@ -165,9 +181,11 @@ def build_invoice_pdf(*, order, buyer_name: str, seller_name: str,
     pdf.set_font("Helvetica", "I", 8)
     gst_line = ""
     if settings.operator_gstin:
+        pos = tax_split.get("place_of_supply")
+        pos_txt = f"Place of supply: {pos}. " if pos else ""
         gst_line = (f"GST on platform services is charged by {settings.operator_name} "
                     f"(GSTIN {settings.operator_gstin}); farm produce is an exempt supply "
-                    "of the farmer. ")
+                    f"of the farmer. {pos_txt}")
     pdf.multi_cell(0, 4,
         _safe(f"{settings.brand_name} is operated by {settings.operator_name}. "
               f"{settings.operator_tagline}. {gst_line}This is a system-generated "

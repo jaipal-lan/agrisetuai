@@ -3,7 +3,7 @@
 A farmer, a buyer, a field agent / leader / manager, a transport partner and the
 superadmin each see a home screen tailored to what they do.
 """
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends
 from sqlalchemy import func, select
@@ -63,6 +63,48 @@ def _settled_gmv(db: Session) -> object:
         t = o.accepted_terms or {}
         gmv += money(float(t.get("price_per_unit", 0)) * float(t.get("quantity", 0)))
     return gmv
+
+
+_PAID = (S.PAID, S.PACKING, S.READY_FOR_PICKUP, S.PICKED_UP, S.IN_TRANSIT,
+         S.OUT_FOR_DELIVERY, S.DELIVERED_PENDING_ACCEPTANCE, S.COMPLETED, S.SETTLED)
+
+
+@router.get("/trend")
+def trend(days: int = 30, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """A 30-day activity trend tailored to the role, for the dashboard chart:
+    farmer → their sales GMV, buyer → their spend, field agent → orders handled,
+    staff → platform GMV. Zero-filled so every day has a point."""
+    role = user.role
+    base = select(Order).where(Order.status.in_(_PAID))
+
+    def gmv(o):
+        t = o.accepted_terms or {}
+        return float(t.get("price_per_unit", 0)) * float(t.get("quantity", 0))
+
+    if role == Role.FARMER:
+        metric, unit, stmt, fn, is_money = "sales", "₹", base.where(Order.seller_id == user.id), gmv, True
+    elif role in (Role.BUYER_HOUSEHOLD, Role.BUYER_BUSINESS):
+        metric, unit, stmt, fn, is_money = "spend", "₹", base.where(Order.buyer_id == user.id), gmv, True
+    elif role == Role.FIELD_AGENT:
+        metric, unit, stmt, fn, is_money = "handled", "", base.where(Order.assigned_agent_id == user.id), (lambda o: 1), False
+    elif role in (Role.FIELD_LEADER, Role.FIELD_MANAGER, Role.SUPERADMIN):
+        metric, unit, stmt, fn, is_money = "gmv", "₹", base, gmv, True
+    else:  # transport and anything else — no natural single-measure trend here
+        return {"metric": None, "unit": "", "series": None}
+
+    days = max(7, min(180, days))
+    today = datetime.now(timezone.utc).date()
+    start_date = today - timedelta(days=days - 1)
+    start_dt = datetime(start_date.year, start_date.month, start_date.day, tzinfo=timezone.utc)
+    buckets = {start_date + timedelta(days=i): 0.0 for i in range(days)}
+    for o in db.scalars(stmt.where(Order.created_at >= start_dt)):
+        d = o.created_at.date() if o.created_at else None
+        if d in buckets:
+            buckets[d] += fn(o)
+
+    series = [{"date": d.isoformat(), "value": (float(money(v)) if is_money else int(v))}
+              for d, v in sorted(buckets.items())]
+    return {"metric": metric, "unit": unit, "series": series}
 
 
 @router.get("")
@@ -163,6 +205,7 @@ def dashboard(user: User = Depends(get_current_user), db: Session = Depends(get_
         ]
         actions = [
             {"label": "Team console", "href": "/team", "primary": True},
+            {"label": "Control tower", "href": "/control-tower"},
             {"label": "Inspection jobs", "href": "/agent"},
             {"label": "Market prices", "href": "/prices"},
         ]
@@ -213,6 +256,7 @@ def dashboard(user: User = Depends(get_current_user), db: Session = Depends(get_
         ]
         actions = [{"label": "Admin console", "href": "/admin", "primary": True},
                    {"label": "Team console", "href": "/team"},
+                   {"label": "Control tower", "href": "/control-tower"},
                    {"label": "Disputes & refunds", "href": "/support"}]
 
     cards.append({"label": "Unread alerts", "value": unread, "href": "/inbox", "alert": unread > 0})
