@@ -63,6 +63,20 @@ class Settings(BaseSettings):
     mapbox_token: str = ""
     route_api_timeout_seconds: int = 8
 
+    # Web-push (PWA browser notifications), gated on VAPID keys. Generate a pair
+    # with `vapid --gen` (py-vapid) or openssl; set both + a contact subject. When
+    # unset, push is simply off (in-app + optional WhatsApp/email still deliver).
+    vapid_public_key: str = ""
+    vapid_private_key: str = ""
+    vapid_subject: str = "mailto:ops@kissansetu.in"
+
+    # Crop-image triage. A real vision model (disease/quality likelihoods) is
+    # gated behind vision_provider + vision_api_key — until then, triage runs the
+    # dependency-free checks only (exact-duplicate detection via stored checksums).
+    # Likelihoods are always framed as indicative, never a diagnosis.
+    vision_provider: str = ""        # e.g. "google_vision" (future); "" = heuristic-only
+    vision_api_key: str = ""
+
     # Fraud / risk rules (staff /admin/risk-flags). Rule-based, tunable, no ML.
     fraud_highvalue_inr: float = 200000.0   # unverified seller open-stock value that flags
     fraud_dispute_count: int = 3            # disputes opened by one account before flagging

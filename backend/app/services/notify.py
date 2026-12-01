@@ -99,4 +99,12 @@ def send(
             recipient = db.get(User, user_id)
             if recipient is not None and getattr(recipient, "email", None):
                 email_svc.send_email(recipient.email, title, body)
+
+    # Mirror to the recipient's subscribed browsers via Web-Push (gated: no-op
+    # unless VAPID keys are set). Fires for every instant (non-deferred) alert the
+    # user wasn't muted on; dead subscriptions are pruned by the sender.
+    if not deferred:
+        from app.services import webpush
+        if webpush.configured():
+            webpush.send_to_user(db, user_id, title, body)
     return n

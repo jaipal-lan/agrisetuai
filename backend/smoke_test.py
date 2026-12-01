@@ -23,6 +23,9 @@ os.environ["DATA_GOV_IN_API_KEY"] = ""
 os.environ["PRICES_FEED_STATES"] = ""
 os.environ["PRICES_FEED_COMMODITIES"] = ""
 os.environ["SCHEDULER_INTERVAL_SECONDS"] = "0"
+# The cron endpoint is gated on CRON_TOKEN; force it empty so the "disabled
+# without a token" case is deterministic even when the shell exports a real one.
+os.environ["CRON_TOKEN"] = ""
 # Keep uploaded registration evidence out of the real media dir.
 os.environ["MEDIA_DIR"] = tempfile.mkdtemp(prefix="agri-smoke-media-")
 
@@ -178,6 +181,19 @@ def run():
                      files=[("file", ("real.png", good_png, "image/png"))])
     check("genuine image upload succeeds and returns an object_key",
           up.status_code == 200 and up.json().get("object_key"))
+    okey = up.json()["object_key"]
+    # Crop triage: vision model not configured (heuristic-only), but duplicate
+    # detection works off the stored checksum. Re-upload identical bytes -> dupe.
+    client.post("/api/media/upload", headers=hdr(bz_tok),
+                files=[("file", ("real2.png", good_png, "image/png"))])
+    tri = client.get("/api/media/triage", headers=hdr(bz_tok), params={"object_key": okey}).json()
+    check("crop triage reports vision model not configured",
+          tri.get("configured") is False and "disclaimer" in tri)
+    check("crop triage flags a reused (duplicate) image",
+          tri["checks"]["duplicate"] is True and tri["checks"]["duplicate_count"] >= 1)
+    check("crop triage is owner/staff-only",
+          client.get("/api/media/triage", headers=hdr(farmer),
+                     params={"object_key": okey}).status_code == 403)
     # Password reset via OTP.
     rcode = client.post("/api/auth/otp/request", json={"phone": ph}).json()["dev_code"]
     rtok = client.post("/api/auth/otp/verify-phone", json={"phone": ph, "code": rcode}).json()["phone_token"]
@@ -1422,6 +1438,22 @@ def run():
         _cfg.fraud_dispute_count = _orig_dc
     check("risk-flags is staff-only (buyer forbidden)",
           client.get("/api/admin/risk-flags", headers=hdr(buyer)).status_code == 403)
+
+    print("\n== Web-push subscription registry (gated on VAPID) ==")
+    vk = client.get("/api/push/vapid-key").json()
+    check("vapid-key endpoint exposes key + enabled flag", "enabled" in vk and "key" in vk)
+    ep = "https://example-push.test/ep/abc123"
+    sub = client.post("/api/push/subscribe", headers=hdr(farmer),
+                      json={"endpoint": ep, "keys": {"p256dh": "BPtestkey", "auth": "authsecret"}})
+    check("browser push subscription stored", sub.json().get("ok") is True)
+    sub2 = client.post("/api/push/subscribe", headers=hdr(farmer),
+                       json={"endpoint": ep, "keys": {"p256dh": "BPtestkey2", "auth": "authsecret2"}})
+    check("re-subscribing the same endpoint upserts", sub2.status_code == 200)
+    un = client.post("/api/push/unsubscribe", headers=hdr(farmer), json={"endpoint": ep})
+    check("browser push unsubscribe ok", un.json().get("ok") is True)
+    check("push subscribe requires auth",
+          client.post("/api/push/subscribe",
+                      json={"endpoint": "x", "keys": {"p256dh": "a", "auth": "b"}}).status_code in (401, 403))
 
     print("\n== Admin broadcast announcement (audience targeting) ==")
     r = client.post("/api/admin/broadcast", headers=hdr(superadmin),

@@ -42,6 +42,7 @@ from app.models.support import (
     Dispute,
     MediaObject,
     Notification,
+    PushSubscription,
     QualityCase,
     SupportTicket,
 )

@@ -3,16 +3,18 @@ import os
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 from fastapi.responses import FileResponse, RedirectResponse, Response
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.deps import get_current_user
 from app.core.ids import public_id
+from app.core.rbac import Role
 from app.core.security import verify_media_token
 from app.core import filetype
 from app.models.support import MediaObject
-from app.services import antivirus, audit, storage
+from app.services import antivirus, audit, crop_triage, storage
 
 # Local on-disk prefix for PRIVATE files (KYC / ID docs). The public /media/file
 # route refuses this prefix, so private files are only reachable via /media/secure
@@ -150,6 +152,20 @@ async def upload(
         "content_type": ctype,
         "storage": "cloudinary" if storage.configured() else "local",
     }
+
+
+@router.get("/triage")
+def triage(object_key: str, user=Depends(get_current_user), db: Session = Depends(get_db)):
+    """Indicative triage for an uploaded crop image: exact-duplicate detection now,
+    and gated vision likelihoods when a model is configured. Never a diagnosis.
+    Visible to the image's owner and to field staff."""
+    media = db.scalar(select(MediaObject).where(MediaObject.object_key == object_key))
+    if media is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Media not found")
+    staff = user.role in (Role.SUPERADMIN, Role.FIELD_MANAGER, Role.FIELD_LEADER, Role.FIELD_AGENT)
+    if media.owner_id != user.id and not staff:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Not permitted for this media")
+    return crop_triage.triage(db, media)
 
 
 def _serve_local(object_key: str):
