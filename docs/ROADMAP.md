@@ -93,9 +93,11 @@ Ordered by dependency and PRD risk-gating.
       carrier load). Mandal/role dashboards + charts shipped; agent performance in admin.
 
 ### Phase E — AI advisory (controlled, parallel)
-- [x] Crop triage returning **likelihoods with uncertainty**, not diagnosis
-      (`app/services/advisory_engine.py`; keyword-matched for now — image model
-      still to add).
+- [~] Crop triage returning **likelihoods with uncertainty**, not diagnosis.
+      Image triage seam shipped (`app/services/crop_triage.py`, `GET /media/triage`):
+      dependency-free exact-duplicate detection (reused-photo signal) runs now; the
+      vision model (disease/quality likelihoods) is gated on `vision_provider` +
+      `vision_api_key`, to wire when adopting a vision API.
 - [x] Reviewed knowledge base (crop/region/season/source-date) + agronomist
       escalation. **No model-invented pesticide doses** — label-sourced only.
 - [x] Weather/calendar, market prices, scheme cards (with source + last-checked).
@@ -125,7 +127,8 @@ Five product/compliance gaps found in a flow review, now closed (smoke 545):
 
 Still a deliberate non-goal: a multi-item cart — each inspected lot is its own
 order, so a cart would fight the inspection/settlement model. Web-push for the PWA
-is optional; email (gated SMTP) was added as the off-app channel alongside WhatsApp.
+is now wired (gated on VAPID keys: service worker + /push/* + per-user opt-in),
+alongside the existing off-app channels (gated WhatsApp, gated SMTP email).
 
 ## Known simplifications in the current build
 - Payment provider is a mock with the same idempotent, ledger-backed shape as a
