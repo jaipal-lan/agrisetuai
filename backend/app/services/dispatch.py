@@ -71,18 +71,41 @@ def active_load(db: Session, carrier_id: int) -> int:
     ) or 0
 
 
+def active_loads(db: Session) -> dict[int, int]:
+    """Every carrier's active (inflight) load in a single grouped query —
+    {carrier_id: count}. Lets a caller scoring many carriers (suggest) or many
+    orders (control tower) avoid a per-carrier count query."""
+    rows = db.execute(
+        select(Shipment.courier_id, func.count(Shipment.id))
+        .join(Order, Shipment.order_id == Order.id)
+        .where(Shipment.courier_id.is_not(None), Order.status.in_(INFLIGHT))
+        .group_by(Shipment.courier_id)
+    ).all()
+    return {cid: n for cid, n in rows}
+
+
 def _rank_key(row: dict):
     # Eligible first; then best rating (None sorts last); then lightest load; then name.
     rating = row["rating"] if row["rating"] is not None else -1.0
     return (not row["eligible"], -rating, row["active_load"], row["name"].lower())
 
 
-def suggest(db: Session, order: Order, vehicle_class: str | None = None) -> list[dict]:
+def suggest(db: Session, order: Order, vehicle_class: str | None = None, *,
+            loads: dict[int, int] | None = None,
+            carriers: list[Carrier] | None = None) -> list[dict]:
     """Every carrier scored for this order, best-first, each row carrying the exact
-    reasons it is or isn't eligible (so the UI can explain the pick)."""
+    reasons it is or isn't eligible (so the UI can explain the pick).
+
+    `loads` / `carriers` let a caller that scores several orders (e.g. the control
+    tower) pass the carrier list and the active-load map it already fetched, so this
+    doesn't re-query them per order."""
     area = _area_tokens(db, destination_mandal(db, order))
+    if loads is None:
+        loads = active_loads(db)
+    if carriers is None:
+        carriers = list(db.scalars(select(Carrier)))
     rows = []
-    for c in db.scalars(select(Carrier)):
+    for c in carriers:
         serves = serves_area(c, area)
         veh = vehicle_ok(c, vehicle_class)
         verified = c.kyc_status == "verified"
@@ -90,7 +113,7 @@ def suggest(db: Session, order: Order, vehicle_class: str | None = None) -> list
             "carrier_id": c.id, "name": c.name, "code": c.code,
             "active": bool(c.active), "kyc_status": c.kyc_status,
             "rating": float(c.rating) if c.rating is not None else None,
-            "active_load": active_load(db, c.id),
+            "active_load": loads.get(c.id, 0),
             "serves_area": serves, "vehicle_ok": veh,
             "vehicle_classes": c.vehicle_classes or [],
             "eligible": bool(c.active and verified and serves and veh),
@@ -99,9 +122,11 @@ def suggest(db: Session, order: Order, vehicle_class: str | None = None) -> list
     return rows
 
 
-def best_carrier(db: Session, order: Order, vehicle_class: str | None = None) -> dict | None:
+def best_carrier(db: Session, order: Order, vehicle_class: str | None = None, *,
+                 loads: dict[int, int] | None = None,
+                 carriers: list[Carrier] | None = None) -> dict | None:
     """The top eligible carrier for the order, or None when none qualifies."""
-    for row in suggest(db, order, vehicle_class):
+    for row in suggest(db, order, vehicle_class, loads=loads, carriers=carriers):
         if row["eligible"]:
             return row
     return None

@@ -156,22 +156,29 @@ def post_location(order_id: int, body: LocationPing, user=Depends(_transport),
     if (shipment.carrier_id is not None and shipment.carrier_id != user.id
             and user.role == Role.TRANSPORT):
         raise HTTPException(403, "This delivery is assigned to another courier.")
-    prev_lat, prev_lng, prev_at = shipment.last_lat, shipment.last_lng, shipment.last_location_at
     now = utcnow()
     shipment.last_lat = body.lat
     shipment.last_lng = body.lng
     shipment.last_location_at = now
 
-    # Append to the persisted breadcrumb trail, throttled: skip a near-duplicate
-    # ping (< 20s AND < 50m from the previous point) so the trail stays bounded
-    # while still capturing real movement. The latest position above is unthrottled.
+    # Append to the persisted breadcrumb trail, throttled against the LAST STORED
+    # breadcrumb (not the previous ping): record real movement (>= 50m) immediately,
+    # and when the courier is stationary keep only a periodic heartbeat (<= every
+    # 5 min), so a parked/idle shipment can't grow the trail without bound. Measuring
+    # from the last stored point also captures slow cumulative movement that a
+    # ping-to-ping check would keep discarding. The latest position written above is
+    # unthrottled.
+    HEARTBEAT_S = 300
+    last_bc = db.scalar(
+        select(ShipmentLocation).where(ShipmentLocation.shipment_id == shipment.id)
+        .order_by(ShipmentLocation.id.desc()).limit(1))
     append = True
-    if prev_at is not None and prev_lat is not None and prev_lng is not None:
+    if last_bc is not None and last_bc.at is not None:
         from app.services.distance import haversine_km
-        prev_at_aware = prev_at if prev_at.tzinfo else prev_at.replace(tzinfo=timezone.utc)
-        gap_s = (now - prev_at_aware).total_seconds()
-        moved_km = haversine_km(float(prev_lat), float(prev_lng), body.lat, body.lng)
-        if gap_s < 20 and moved_km < 0.05:
+        bc_at = last_bc.at if last_bc.at.tzinfo else last_bc.at.replace(tzinfo=timezone.utc)
+        gap_s = (now - bc_at).total_seconds()
+        moved_km = haversine_km(float(last_bc.lat), float(last_bc.lng), body.lat, body.lng)
+        if moved_km < 0.05 and gap_s < HEARTBEAT_S:
             append = False
     if append:
         db.add(ShipmentLocation(shipment_id=shipment.id, lat=body.lat, lng=body.lng, at=now))
