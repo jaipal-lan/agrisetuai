@@ -23,6 +23,9 @@ os.environ["DATA_GOV_IN_API_KEY"] = ""
 os.environ["PRICES_FEED_STATES"] = ""
 os.environ["PRICES_FEED_COMMODITIES"] = ""
 os.environ["SCHEDULER_INTERVAL_SECONDS"] = "0"
+# The cron endpoint is gated on CRON_TOKEN; force it empty so the "disabled
+# without a token" case is deterministic even when the shell exports a real one.
+os.environ["CRON_TOKEN"] = ""
 # Keep uploaded registration evidence out of the real media dir.
 os.environ["MEDIA_DIR"] = tempfile.mkdtemp(prefix="agri-smoke-media-")
 
@@ -168,6 +171,29 @@ def run():
           len(bz_kyc) == 1 and bz_kyc[0].get("business")
           and len(bz_kyc[0]["business"]["evidence"]) == 1
           and "/media/secure/" in (bz_kyc[0]["business"]["evidence"][0].get("url") or ""))
+    # Media upload: always-on magic-byte sniff rejects a spoofed Content-Type,
+    # and a genuine file (matching magic bytes) is accepted + stored.
+    spoof = client.post("/api/media/upload", headers=hdr(bz_tok),
+                        files=[("file", ("evil.png", b"<script>not a png</script>", "image/png"))])
+    check("upload with mismatched magic bytes is rejected", spoof.status_code == 400)
+    good_png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 40  # valid PNG signature is enough for the sniff
+    up = client.post("/api/media/upload", headers=hdr(bz_tok),
+                     files=[("file", ("real.png", good_png, "image/png"))])
+    check("genuine image upload succeeds and returns an object_key",
+          up.status_code == 200 and up.json().get("object_key"))
+    okey = up.json()["object_key"]
+    # Crop triage: vision model not configured (heuristic-only), but duplicate
+    # detection works off the stored checksum. Re-upload identical bytes -> dupe.
+    client.post("/api/media/upload", headers=hdr(bz_tok),
+                files=[("file", ("real2.png", good_png, "image/png"))])
+    tri = client.get("/api/media/triage", headers=hdr(bz_tok), params={"object_key": okey}).json()
+    check("crop triage reports vision model not configured",
+          tri.get("configured") is False and "disclaimer" in tri)
+    check("crop triage flags a reused (duplicate) image",
+          tri["checks"]["duplicate"] is True and tri["checks"]["duplicate_count"] >= 1)
+    check("crop triage is owner/staff-only",
+          client.get("/api/media/triage", headers=hdr(farmer),
+                     params={"object_key": okey}).status_code == 403)
     # Password reset via OTP.
     rcode = client.post("/api/auth/otp/request", json={"phone": ph}).json()["dev_code"]
     rtok = client.post("/api/auth/otp/verify-phone", json={"phone": ph, "code": rcode}).json()["phone_token"]
@@ -503,6 +529,28 @@ def run():
                    params={"from_mandal_id": a_id, "to_mandal_id": b_id}).json()
     check("haversine distance computed between mandals", d["source"] == "haversine")
     check("computed distance is positive", float(d["route_km"]) > 1)
+    # Real routing provider (gated): used when configured (source=provider), and
+    # falls back to haversine on any provider failure. Stubbed — no network.
+    from app.core.config import settings as _st
+    from app.services import distance as _dist
+    _orig_http, _orig_prov = _dist._http_route_km, _st.distance_provider
+    try:
+        _dist._route_cache.clear()
+        _st.distance_provider = "osrm"
+        _dist._http_route_km = lambda *a, **k: 73.0
+        rp = client.get("/api/logistics/distance", headers=hdr(buyer),
+                        params={"from_mandal_id": a_id, "to_mandal_id": b_id}).json()
+        check("routing provider is used when configured",
+              rp["source"] == "osrm" and float(rp["route_km"]) == 73.0)
+        _dist._route_cache.clear()
+        _dist._http_route_km = lambda *a, **k: None
+        rf = client.get("/api/logistics/distance", headers=hdr(buyer),
+                        params={"from_mandal_id": a_id, "to_mandal_id": b_id}).json()
+        check("routing falls back to haversine when the provider fails",
+              rf["source"] == "haversine")
+    finally:
+        _dist._http_route_km, _st.distance_provider = _orig_http, _orig_prov
+        _dist._route_cache.clear()
     # Pick a serviceable mandal (the district also carries loaded-but-inactive ones).
     svc_id = next((m["id"] for m in two if m.get("serviceable")), a_id)
     svc = client.get("/api/logistics/serviceability", headers=hdr(buyer),
@@ -554,6 +602,26 @@ def run():
                     json={"courier_id": carrier_id, "vehicle_class": "mini_truck"})
     check("unverified carrier cannot be assigned", r.status_code == 409)
     client.patch(f"/api/carriers/{carrier_id}", headers=hdr(superadmin), json={"kyc_status": "verified"})
+    # Auto-assignment + logistics control tower. A broadly-serviceable (no declared
+    # areas) verified carrier guarantees auto-assign always has an eligible pick,
+    # independent of the seeded order's destination.
+    ac = client.post("/api/carriers", headers=hdr(superadmin),
+                     json={"name": "Auto Courier", "code": "AUTO"}).json()
+    client.patch(f"/api/carriers/{ac['id']}", headers=hdr(superadmin), json={"kyc_status": "verified"})
+    sug = client.get("/api/logistics/carriers/suggest", headers=hdr(manager),
+                     params={"order_id": order_id}).json()
+    check("carrier suggestion returns an eligible best pick",
+          bool(sug.get("best")) and sug["best"]["eligible"])
+    check("suggestions include the broadly-serviceable carrier as eligible",
+          any(s["carrier_id"] == ac["id"] and s["eligible"] for s in sug["suggestions"]))
+    aa = client.post(f"/api/orders/{order_id}/auto-assign-courier", headers=hdr(manager), json={})
+    check("auto-assign picks an eligible carrier", aa.status_code == 200 and bool(aa.json().get("courier")))
+    ct = client.get("/api/logistics/control-tower", headers=hdr(manager))
+    check("control tower returns pipeline + carrier load",
+          ct.status_code == 200 and "pipeline" in ct.json()
+          and any(c["carrier_id"] == ac["id"] for c in ct.json()["carriers"]))
+    check("control tower is staff-only (buyer forbidden)",
+          client.get("/api/logistics/control-tower", headers=hdr(buyer)).status_code == 403)
     # Buyer-paid logistics: the buyer picks the courier for their own order.
     r = client.post(f"/api/orders/{order_id}/assign-courier", headers=hdr(buyer),
                     json={"courier_id": carrier_id, "vehicle_class": "mini_truck"})
@@ -601,6 +669,19 @@ def run():
           trk_live["courier_location"].get("distance_km") is not None)
     check("tracking gives a live ETA in minutes",
           trk_live["courier_location"].get("eta_minutes") is not None)
+    # Persisted GPS trail: real movement adds a breadcrumb; a near-duplicate ping
+    # is throttled out. Visible to the order's buyer (a party to the order).
+    client.post(f"/api/transport/orders/{order_id}/location", headers=hdr(transport),
+                json={"lat": 16.5, "lng": 80.6})   # moved far -> new trail point
+    hist1 = client.get(f"/api/orders/{order_id}/location-history", headers=hdr(buyer)).json()
+    check("location history records the courier trail", len(hist1["points"]) >= 2)
+    n_before = len(hist1["points"])
+    client.post(f"/api/transport/orders/{order_id}/location", headers=hdr(transport),
+                json={"lat": 16.5, "lng": 80.6})   # near-duplicate -> throttled
+    hist2 = client.get(f"/api/orders/{order_id}/location-history", headers=hdr(buyer)).json()
+    check("near-duplicate pings are throttled out of the trail", len(hist2["points"]) == n_before)
+    check("trail is oldest-first with timestamps",
+          bool(hist2["points"][0].get("at")) and hist2["points"][-1]["lat"] == 16.5)
     # The transport partner can open the order + its tracking (shared delivery
     # pool) — they are neither buyer, seller, nor office staff.
     check("transport partner can view the order detail",
@@ -1342,6 +1423,62 @@ def run():
                     json={"decision": "uphold"})
     check("non-staff cannot decide disputes", r.status_code in (401, 403))
 
+    print("\n== Fraud / risk flags (rule-based, staff-only) ==")
+    rf = client.get("/api/admin/risk-flags", headers=hdr(superadmin)).json()
+    check("risk-flags returns a structured summary",
+          "count" in rf and "by_severity" in rf and isinstance(rf.get("flags"), list))
+    from app.core.config import settings as _cfg
+    _orig_dc = _cfg.fraud_dispute_count
+    try:
+        _cfg.fraud_dispute_count = 2  # the smoke buyer opened 2 disputes in this run
+        rf2 = client.get("/api/admin/risk-flags", headers=hdr(superadmin)).json()
+        check("dispute-abuse rule flags a repeat opener",
+              any(f["type"] == "dispute_abuse" for f in rf2["flags"]))
+    finally:
+        _cfg.fraud_dispute_count = _orig_dc
+    check("risk-flags is staff-only (buyer forbidden)",
+          client.get("/api/admin/risk-flags", headers=hdr(buyer)).status_code == 403)
+    # Reused-image rule: the same uploaded photo attached to two published listings
+    # is flagged (the crop-triage duplicate signal surfaced in the risk panel).
+    shared_img = client.post("/api/media/upload", headers=hdr(farmer),
+                             files=[("file", ("crop.png", b"\x89PNG\r\n\x1a\n" + b"\x07" * 64,
+                                              "image/png"))]).json()["object_key"]
+
+    def _open_listing_with(price):
+        lid = client.post("/api/listings", headers=hdr(farmer), json={
+            "commodity_id": paddy["id"], "grade_spec_id": grade_id, "total_qty": 50,
+            "min_order_qty": 1, "asking_price": price, "mandal_id": mandal_id,
+            "harvest_year": 2026}).json()["id"]
+        client.post(f"/api/listings/{lid}/media", headers=hdr(farmer),
+                    json={"object_key": shared_img, "media_type": "image"})
+        for n in range(2):  # publish needs 3 images; two sample fillers
+            client.post(f"/api/listings/{lid}/media", headers=hdr(farmer),
+                        json={"object_key": f"sample/reuse-{lid}-{n}.svg", "media_type": "image"})
+        client.post(f"/api/listings/{lid}/publish", headers=hdr(farmer))
+        return lid
+
+    _open_listing_with(20)
+    _open_listing_with(21)
+    rf3 = client.get("/api/admin/risk-flags", headers=hdr(superadmin)).json()
+    check("reused-image rule flags listings sharing a photo",
+          sum(1 for f in rf3["flags"] if f["type"] == "reused_image") >= 2)
+
+    print("\n== Web-push subscription registry (gated on VAPID) ==")
+    vk = client.get("/api/push/vapid-key").json()
+    check("vapid-key endpoint exposes key + enabled flag", "enabled" in vk and "key" in vk)
+    ep = "https://example-push.test/ep/abc123"
+    sub = client.post("/api/push/subscribe", headers=hdr(farmer),
+                      json={"endpoint": ep, "keys": {"p256dh": "BPtestkey", "auth": "authsecret"}})
+    check("browser push subscription stored", sub.json().get("ok") is True)
+    sub2 = client.post("/api/push/subscribe", headers=hdr(farmer),
+                       json={"endpoint": ep, "keys": {"p256dh": "BPtestkey2", "auth": "authsecret2"}})
+    check("re-subscribing the same endpoint upserts", sub2.status_code == 200)
+    un = client.post("/api/push/unsubscribe", headers=hdr(farmer), json={"endpoint": ep})
+    check("browser push unsubscribe ok", un.json().get("ok") is True)
+    check("push subscribe requires auth",
+          client.post("/api/push/subscribe",
+                      json={"endpoint": "x", "keys": {"p256dh": "a", "auth": "b"}}).status_code in (401, 403))
+
     print("\n== Admin broadcast announcement (audience targeting) ==")
     r = client.post("/api/admin/broadcast", headers=hdr(superadmin),
                     json={"title": "Market holiday", "body": "Mandis closed Sunday.", "audience": "farmers"})
@@ -1888,9 +2025,14 @@ def run():
                     json={"issue_type": "defect_on_delivery",
                           "description": "Rotten produce at the bottom, recorded while opening the package",
                           "evidence": {"media": [ev_key]}})
+    rj = r.json()
     check("defect report with evidence -> order disputed (payout frozen)",
-          r.status_code == 200 and r.json()["status"] == "disputed"
-          and bool(r.json().get("dispute", {}).get("public_id")))
+          r.status_code == 200 and rj["status"] == "disputed"
+          and bool(rj.get("dispute", {}).get("public_id")))
+    # A staple is return-required: a reverse pickup is opened automatically.
+    check("staple defect opens a return pickup (reverse logistics)",
+          rj.get("return_required") is True and bool(rj.get("return_request", {}).get("id")))
+    return_id = rj["return_request"]["id"]
     check("a disputed order can no longer be accepted/settled",
           client.post(f"/api/orders/{df_order}/acceptance", headers=hdr(buyer)).status_code == 409)
     dl = client.get("/api/disputes", headers=hdr(superadmin)).json()
@@ -1898,11 +2040,26 @@ def run():
     check("defect claim carries the recorded evidence + unboxing channel",
           ev_key in (dd["evidence"].get("media") or [])
           and dd["evidence"].get("channel") == "unboxing_defect_report")
+    # Refund is BLOCKED until the goods come back (return-required order).
+    r = client.post(f"/api/disputes/{dd['id']}/decision", headers=hdr(superadmin),
+                    json={"decision": "full_refund", "note": "Produce confirmed rotten"})
+    check("refund blocked while the return pickup is still open (409)", r.status_code == 409)
+    # Ops progress the return: requested -> picked_up -> received.
+    r = client.post(f"/api/returns/{return_id}/status", headers=hdr(transport),
+                    json={"status": "picked_up"})
+    check("transport marks the return picked up", r.status_code == 200 and r.json()["status"] == "picked_up")
+    r = client.post(f"/api/returns/{return_id}/status", headers=hdr(superadmin),
+                    json={"status": "received"})
+    check("ops mark the return received", r.status_code == 200 and r.json()["status"] == "received")
+    # Now the refund releases.
     r = client.post(f"/api/disputes/{dd['id']}/decision", headers=hdr(superadmin),
                     json={"decision": "full_refund", "note": "Produce confirmed rotten from unboxing evidence"})
-    check("staff resolve the defect claim with a full refund", r.json()["decision"] == "full_refund")
+    check("staff resolve the defect claim with a full refund once goods are back",
+          r.status_code == 200 and r.json()["decision"] == "full_refund")
     oj = client.get(f"/api/orders/{df_order}", headers=hdr(buyer)).json()
     check("defective order refunded", oj["status"] == "refunded")
+    check("order json now surfaces the refund to the buyer",
+          oj.get("refunded_total") is not None and len(oj.get("refunds", [])) >= 1)
     check("ledger balanced after defect refund",
           client.get("/api/admin/ledger/accounts", headers=hdr(superadmin)).json()["balanced"] is True)
 
@@ -2010,6 +2167,171 @@ def run():
         check("imported price is served", any(p["market"] == "Bowenpally" for p in pushed))
     finally:
         _st2.cron_token = ""
+
+    print("\n== Auto-expiry sweeps (stuck reservations, stale listings/RFQs) ==")
+    from datetime import timedelta as _td
+
+    from sqlalchemy import select as _sel
+
+    from app.core.database import SessionLocal as _SLx
+    from app.models.common import utcnow as _utc
+    from app.models.marketplace import RFQ as _RFQ, Listing as _Lst
+    from app.models.order import OrderStatusEvent as _OSE
+
+    # Top up the main (already published) listing's stock so the end-of-suite flows
+    # have ample availability regardless of what earlier orders consumed.
+    _db = _SLx()
+    try:
+        _l = _db.get(_Lst, listing["id"])
+        _l.total_qty = float(_l.total_qty) + 10000
+        _db.commit()
+    finally:
+        _db.close()
+    xl = {"id": listing["id"]}
+    lav0 = client.get(f"/api/listings/{xl['id']}").json().get("available_qty")
+
+    # An order that reserves stock but is never paid must be auto-cancelled and the
+    # stock released, so a silent buyer can't lock a farmer's produce forever.
+    ue = client.post("/api/offers/buy-now", headers=hdr(buyer),
+                     json={"listing_id": xl["id"], "quantity": 100}).json()
+    ue_order = ue["order"]["id"]
+    client.post(f"/api/orders/{ue_order}/assign-inspection", headers=hdr(manager), json={"agent_id": 3})
+    client.post(f"/api/agent/orders/{ue_order}/inspection", headers=hdr(agent),
+                json={"client_draft_id": "draft-ue-1", "gross_weight": 100, "tare_weight": 0, "outcome": "pass"})
+    client.post(f"/api/orders/{ue_order}/buyer-approve", headers=hdr(buyer))
+    client.post(f"/api/orders/{ue_order}/confirm-quote", headers=hdr(buyer), json={"route_km": 40})
+    oj = client.get(f"/api/orders/{ue_order}", headers=hdr(buyer)).json()
+    check("unpaid order sits at payment_pending (holding reserved stock)",
+          oj["status"] == "payment_pending")
+    # Backdate the time it entered payment_pending so the 48h sweep fires now.
+    _db = _SLx()
+    try:
+        ev = _db.scalars(_sel(_OSE).where(_OSE.order_id == ue_order,
+                                          _OSE.to_status == "payment_pending")).all()[-1]
+        ev.at = _utc() - _td(hours=72)
+        _db.commit()
+    finally:
+        _db.close()
+    sr = client.post("/api/admin/scheduler/run", headers=hdr(superadmin)).json()
+    check("scheduler reports expired unpaid orders", sr.get("expired_unpaid_orders", 0) >= 1)
+    oj = client.get(f"/api/orders/{ue_order}", headers=hdr(buyer)).json()
+    check("unpaid order auto-cancelled by the sweep", oj["status"] == "cancelled")
+    lav1 = client.get(f"/api/listings/{xl['id']}").json().get("available_qty")
+    check("auto-expiry released the reserved stock back to the listing",
+          lav0 is None or lav1 is None or float(lav1) >= float(lav0))
+
+    # A stale open buyer request is swept to EXPIRED.
+    rfq = client.post("/api/rfqs", headers=hdr(buyer), json={
+        "commodity_id": paddy["id"], "requested_qty": 50, "unit": "kg",
+        "price_min": 10, "price_max": 20}).json()
+    _db = _SLx()
+    try:
+        row = _db.get(_RFQ, rfq["id"])
+        row.created_at = _utc() - _td(days=60)
+        _db.commit()
+    finally:
+        _db.close()
+    sr = client.post("/api/admin/scheduler/run", headers=hdr(superadmin)).json()
+    check("scheduler reports expired stale requests", sr.get("expired_rfqs", 0) >= 1)
+    rj = client.get(f"/api/rfqs/{rfq['id']}", headers=hdr(buyer)).json()
+    check("stale request swept to expired", rj["status"] == "expired")
+
+    print("\n== DPDP: data export + account erasure ==")
+    erase_tok = login(client, "919870000071", role="buyer_household", name="Erase Me")
+    exp = client.get("/api/auth/me/export", headers=hdr(erase_tok))
+    check("user can export their own data", exp.status_code == 200 and "account" in exp.json())
+    check("export is scoped to the user (no foreign orders)",
+          exp.json().get("orders") == [])
+    check("deletion needs explicit confirmation",
+          client.post("/api/auth/me/delete", headers=hdr(erase_tok), json={}).status_code == 400)
+    # A user with an in-flight order cannot be erased until it resolves.
+    check("erasure blocked while an order is in progress",
+          client.post("/api/auth/me/delete", headers=hdr(buyer),
+                      json={"confirm": True}).status_code == 409)
+    dr = client.post("/api/auth/me/delete", headers=hdr(erase_tok), json={"confirm": True})
+    check("clean account is erased", dr.status_code == 200 and dr.json().get("deleted") is True)
+    check("sessions revoked after erasure (token no longer valid)",
+          client.get("/api/auth/me", headers=hdr(erase_tok)).status_code == 401)
+
+    print("\n== GST: HSN + place-of-supply split; gated statutory withholding ==")
+    from app.core.database import SessionLocal as _SL
+    from app.models.order import Order as _Ord
+    from app.services.invoicing import tax_breakdown as _taxb
+    from app.core.money import money as _mny
+    _db = _SL()
+    try:
+        _o = _db.get(_Ord, aa_order)
+        tb = _taxb(_db, _o)
+        tax_total = _mny(tb["tax_total"])
+        split_sum = _mny(tb["cgst"]) + _mny(tb["sgst"]) + _mny(tb["igst"])
+        check("GST split (CGST+SGST+IGST) reconciles to the tax total", split_sum == tax_total)
+        check("intra-state supply uses CGST+SGST, not IGST",
+              _mny(tb["igst"]) == _mny(0) if tb["intra_state"] else _mny(tb["igst"]) == tax_total)
+    finally:
+        _db.close()
+    # A commodity with an HSN code prints it on the invoice PDF.
+    from app.services.invoice_pdf import build_invoice_pdf as _bip
+    _db = _SL()
+    try:
+        _o = _db.get(_Ord, aa_order)
+        pdf = _bip(order=_o, buyer_name="B", seller_name="S", commodity_name="Paddy",
+                   paid=True, invoice_number="KS/LAN/2026-27/200000000999",
+                   hsn_code="1006", tax_split=_taxb(_db, _o))
+        check("invoice PDF builds with HSN + tax split", isinstance(pdf, (bytes, bytearray)) and len(pdf) > 500)
+    finally:
+        _db.close()
+    # Gated statutory withholding: with TCS/TDS rates set, a fresh settlement deducts
+    # them from the seller payout and the ledger still balances.
+    from app.core.config import settings as _xp
+    _orig_rates = (_xp.tcs_gst_rate, _xp.tds_194o_rate)
+    _xp.tcs_gst_rate, _xp.tds_194o_rate = 1.0, 1.0
+    try:
+        wo = client.post("/api/offers/buy-now", headers=hdr(buyer),
+                         json={"listing_id": xl["id"], "quantity": 100}).json()["order"]["id"]
+        client.post(f"/api/orders/{wo}/assign-inspection", headers=hdr(manager), json={"agent_id": 3})
+        client.post(f"/api/agent/orders/{wo}/inspection", headers=hdr(agent),
+                    json={"client_draft_id": "draft-wh-1", "gross_weight": 100, "tare_weight": 0, "outcome": "pass"})
+        client.post(f"/api/orders/{wo}/buyer-approve", headers=hdr(buyer))
+        client.post(f"/api/orders/{wo}/confirm-quote", headers=hdr(buyer), json={"route_km": 40})
+        client.post(f"/api/orders/{wo}/pay", headers=hdr(buyer))
+        client.post(f"/api/orders/{wo}/packing-complete", headers=hdr(agent), json={})
+        client.post(f"/api/orders/{wo}/assign-courier", headers=hdr(buyer), json={"courier_id": carrier_id})
+        for ev in ("picked_up", "in_transit", "out_for_delivery", "delivered"):
+            client.post(f"/api/orders/{wo}/shipment/event", headers=hdr(transport), json={"event": ev})
+        client.post(f"/api/orders/{wo}/acceptance", headers=hdr(buyer))
+        oj = client.get(f"/api/orders/{wo}", headers=hdr(buyer)).json()
+        check("order settles with withholding enabled", oj["status"] == "settled")
+        accts = client.get("/api/admin/ledger/accounts", headers=hdr(superadmin)).json()
+        check("ledger balanced with TCS/TDS withholding", accts["balanced"] is True)
+        names = set(accts.get("accounts", {}).keys())
+        check("TCS + TDS payable legs posted", "tcs_payable" in names and "tds_payable" in names)
+    finally:
+        _xp.tcs_gst_rate, _xp.tds_194o_rate = _orig_rates
+
+    print("\n== Reviews: moderation + seller reliability ==")
+    sj = client.get(f"/api/orders/{aa_order}", headers=hdr(buyer)).json()
+    seller_uid = sj["seller_id"]
+    rv = client.post("/api/reviews", headers=hdr(buyer),
+                     json={"order_id": aa_order, "subject_type": "farmer", "rating": 5,
+                           "comment": "Great produce"})
+    check("buyer can review the seller after settlement", rv.status_code == 201)
+    rid = rv.json()["id"]
+    before = client.get("/api/reviews", params={"subject_type": "farmer", "subject_id": seller_uid}).json()
+    check("review counts toward the seller's public rating", before["summary"]["count"] >= 1)
+    check("seller card exposes fulfilment reliability", "fulfilment" in before)
+    # A farmer can't moderate; ops can hide an abusive review.
+    check("non-ops cannot moderate a review",
+          client.post(f"/api/reviews/{rid}/moderate", headers=hdr(buyer),
+                      json={"hidden": True}).status_code == 403)
+    mod = client.post(f"/api/reviews/{rid}/moderate", headers=hdr(superadmin),
+                      json={"hidden": True, "note": "spam"})
+    check("ops hide a review", mod.status_code == 200 and mod.json()["hidden"] is True)
+    after = client.get("/api/reviews", params={"subject_type": "farmer", "subject_id": seller_uid}).json()
+    check("hidden review drops out of the public aggregate",
+          after["summary"]["count"] == before["summary"]["count"] - 1)
+    rep = client.get(f"/api/reviews/seller/{seller_uid}").json()
+    check("seller reputation endpoint returns rating + fulfilment",
+          "rating" in rep and "fulfilment" in rep and "reliability_pct" in rep["fulfilment"])
 
     print(f"\n==== {_checks['pass']} passed, {_checks['fail']} failed ====")
     return _checks["fail"] == 0

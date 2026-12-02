@@ -34,8 +34,13 @@ class User(Base, TimestampMixin):
     # Government photo-ID proofs uploaded for identity verification:
     # [{object_key, doc_type, uploaded_at}]. Restricted media; owner + staff only.
     id_documents: Mapped[list | None] = mapped_column(JSON, default=list)
-    status: Mapped[str] = mapped_column(String(16), default="active")  # active|suspended
+    status: Mapped[str] = mapped_column(String(16), default="active")  # active|suspended|deleted
     consent_at: Mapped[str | None] = mapped_column(String(40))
+    # DPDP Act 2023: self-service erasure. On deletion the PII above is anonymised,
+    # id_documents scrubbed, status set "deleted" and sessions revoked; financial
+    # and audit rows are retained (legal obligation) but no longer identify a person.
+    deletion_requested_at: Mapped[str | None] = mapped_column(String(40))
+    deleted_at: Mapped[str | None] = mapped_column(String(40))
     onboarding_complete: Mapped[bool] = mapped_column(Boolean, default=False)
     # Bump to revoke all outstanding sessions (staff leave, logout-all).
     token_version: Mapped[int] = mapped_column(default=0)

@@ -577,6 +577,38 @@ export default function OrderDetail() {
       )}
       <Certificate orderId={id} />
 
+      {/* Reverse-logistics return pickup (buyer + staff see its live state). */}
+      {order.return_request && (
+        <div className="card" style={{ marginTop: 16, borderLeft: "4px solid var(--green-600)" }}>
+          <b>{t("rp_return_title")}</b>
+          <div className="between" style={{ fontSize: 13, marginTop: 6 }}>
+            <span className="muted">{t("rp_return_status")}</span>
+            <span>{t("rp_rs_" + order.return_request.status)}</span>
+          </div>
+          {["requested", "pickup_scheduled", "picked_up"].includes(order.return_request.status) && (
+            <p className="muted" style={{ fontSize: 13, marginTop: 6 }}>{t("rp_return_in_progress")}</p>
+          )}
+        </div>
+      )}
+
+      {/* Refund visibility: the buyer always sees what has been refunded. */}
+      {order.refunds && order.refunds.length > 0 && (
+        <div className="card" style={{ marginTop: 16, borderLeft: "4px solid var(--green-600)" }}>
+          <b>{t("rp_refunds_title")}</b>
+          {order.refunds.map((r, i) => (
+            <div key={i} className="between" style={{ fontSize: 13, marginTop: 6 }}>
+              <span className="muted">{r.at ? new Date(r.at).toLocaleDateString() : ""}</span>
+              <span>₹{r.amount}</span>
+            </div>
+          ))}
+          {order.refunded_total && (
+            <div className="between" style={{ marginTop: 8, fontWeight: 600 }}>
+              <span>{t("rp_refunded_total")}</span><span>₹{order.refunded_total}</span>
+            </div>
+          )}
+        </div>
+      )}
+
       {err && <div className="error">{err}</div>}
 
       {/* Staff: assign inspection */}

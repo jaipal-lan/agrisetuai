@@ -5,6 +5,7 @@ import { useEffect, useRef, useState } from "react";
 import AddressPicker from "../components/AddressPicker";
 import { absUrl, api, getUser, logout, setSession, uploadMedia } from "../lib/api";
 import { useI18n } from "../lib/i18n";
+import { disablePush, enablePush, getPushState } from "../lib/push";
 import { ROLE_LABEL, roleGate } from "../lib/roles";
 
 export default function Profile() {
@@ -15,12 +16,36 @@ export default function Profile() {
   const [err, setErr] = useState(null);
   const [prefs, setPrefs] = useState(null);
   const [savingPref, setSavingPref] = useState(null);
+  const [push, setPush] = useState(null);
+  const [pushBusy, setPushBusy] = useState(false);
+  const [pushMsg, setPushMsg] = useState(null);
 
   useEffect(() => {
     setMe(getUser());
     api("/auth/me").then(setDetail).catch((e) => setErr(e.message));
     api("/auth/notification-preferences").then(setPrefs).catch(() => {});
+    getPushState().then(setPush).catch(() => setPush({ supported: false }));
   }, []);
+
+  async function togglePush() {
+    setPushBusy(true);
+    setPushMsg(null);
+    try {
+      if (push?.subscribed) {
+        await disablePush();
+        setPush({ ...push, subscribed: false });
+      } else {
+        await enablePush();
+        setPush({ ...push, subscribed: true });
+      }
+    } catch (e) {
+      const m = { not_configured: t("push_not_configured"), denied: t("push_denied"),
+                  unsupported: t("push_unsupported") }[e.message] || e.message;
+      setPushMsg(m);
+    } finally {
+      setPushBusy(false);
+    }
+  }
 
   // Set one category to a delivery mode: instant | digest | off.
   async function setMode(key, mode) {
@@ -47,6 +72,33 @@ export default function Profile() {
     try { await api("/auth/logout", { method: "POST" }); } catch {}
     logout();
     router.push("/");
+  }
+
+  async function downloadMyData() {
+    setErr(null);
+    try {
+      const data = await api("/auth/me/export");
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "kissansetu-my-data.json";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (e) { setErr(e.message); }
+  }
+
+  const [deleting, setDeleting] = useState(false);
+  async function deleteMyAccount() {
+    if (!window.confirm(t("pf_delete_confirm"))) return;
+    setDeleting(true); setErr(null);
+    try {
+      await api("/auth/me/delete", { method: "POST", body: { confirm: true } });
+      logout();
+      router.push("/");
+    } catch (e) { setErr(e.message); setDeleting(false); }
   }
 
   const langLabel = { te: "తెలుగు", en: "English", hi: "हिन्दी" }[lang] || lang;
@@ -103,6 +155,21 @@ export default function Profile() {
       {prefs && (
         <>
           <h2>{t("pf_notifications")}</h2>
+          {push && push.supported && (
+            <div className="card between" style={{ gap: 10, flexWrap: "wrap", marginBottom: 12 }}>
+              <div>
+                <b>{t("push_title")}</b>
+                <div className="muted" style={{ fontSize: 13 }}>
+                  {push.enabled ? t("push_desc") : t("push_not_configured")}
+                </div>
+                {pushMsg && <div className="muted" style={{ fontSize: 13, color: "var(--amber-600)" }}>{pushMsg}</div>}
+              </div>
+              <button className={push.subscribed ? "ghost" : ""} onClick={togglePush}
+                      disabled={pushBusy || !push.enabled}>
+                {pushBusy ? "…" : push.subscribed ? t("push_disable") : t("push_enable")}
+              </button>
+            </div>
+          )}
           <p className="muted" style={{ fontSize: 14, marginTop: -8 }}>
             {t("pf_notif_help")} <b>{t("notif_instant")}</b> {t("pf_notif_help2")}
             {" "}<b>{t("notif_daily")}</b> {t("pf_notif_help3")} <b>{t("notif_off")}</b> {t("pf_notif_help4")}
@@ -147,6 +214,16 @@ export default function Profile() {
         <Link href="/dashboard" className="btn ghost">{t("pf_my_dashboard")}</Link>
         <button className="danger" onClick={doLogout}>{t("logout")}</button>
       </div>
+
+      <h2>{t("pf_privacy")}</h2>
+      <p className="muted" style={{ fontSize: 13 }}>{t("pf_privacy_help")}</p>
+      <div className="row">
+        <button className="ghost" onClick={downloadMyData}>{t("pf_export_data")}</button>
+        <button className="danger" onClick={deleteMyAccount} disabled={deleting}>
+          {deleting ? t("pf_deleting") : t("pf_delete_account")}
+        </button>
+      </div>
+      <p className="muted" style={{ fontSize: 12, marginTop: 6 }}>{t("pf_delete_note")}</p>
     </div>
   );
 }

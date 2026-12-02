@@ -64,6 +64,24 @@ class Notification(Base, TimestampMixin):
     deferred: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
 
 
+class PushSubscription(Base, TimestampMixin):
+    """A browser Web-Push subscription for a user (one row per device/browser).
+
+    Captured when the user opts into PWA notifications; used by services/webpush.py
+    to deliver pushes. `endpoint` is the push service URL and is unique — a browser
+    re-subscribing upserts the same row. Dead endpoints (404/410) are pruned on send.
+    """
+
+    __tablename__ = "push_subscriptions"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    endpoint: Mapped[str] = mapped_column(Text, unique=True)
+    p256dh: Mapped[str] = mapped_column(String(200))
+    auth: Mapped[str] = mapped_column(String(100))
+    ua: Mapped[str | None] = mapped_column(String(300))
+
+
 class MediaObject(Base, TimestampMixin):
     __tablename__ = "media_objects"
 

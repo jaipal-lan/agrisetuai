@@ -105,21 +105,33 @@ def accept_and_settle(db: Session, order: Order, *, actor_id: int | None,
 
     # Accrue the seller payout: reclassify the seller_payable liability to a clearing
     # account and record a PENDING payout (disbursed later by /admin/payouts/run).
+    # Statutory withholding (GST TCS §52 + income-tax TDS §194-O) is deducted here
+    # when its rate is configured >0 (off by default — confirm applicability with a
+    # CA before enabling; see the Tax-Compliance-Blueprint). Each tax posts its own
+    # payable leg, and the seller receives the net; the ledger stays balanced.
     payable = money(order.seller_payable or 0)
     if payable > money(0):
         idem = f"payout:{order.public_id}"
         if not db.scalar(select(Payout).where(Payout.idempotency_key == idem)):
+            from app.core.config import settings
+
+            tcs = money(payable * D(str(settings.tcs_gst_rate)) / D("100")) if settings.tcs_gst_rate else money(0)
+            tds = money(payable * D(str(settings.tds_194o_rate)) / D("100")) if settings.tds_194o_rate else money(0)
+            net = payable - tcs - tds
+            legs = [Leg("seller_payable", LedgerDirection.DEBIT, payable, "accrue seller payout")]
+            if tcs > money(0):
+                legs.append(Leg("tcs_payable", LedgerDirection.CREDIT, tcs, "GST TCS withheld (§52)"))
+            if tds > money(0):
+                legs.append(Leg("tds_payable", LedgerDirection.CREDIT, tds, "income-tax TDS withheld (§194-O)"))
+            legs.append(Leg("seller_clearing", LedgerDirection.CREDIT, net, "net payout awaiting disbursement"))
             ledger.post(
                 db,
                 txn_group=f"settle:{order.public_id}",
                 order_id=order.id,
                 currency=(order.quote or {}).get("currency", "INR"),
-                legs=[
-                    Leg("seller_payable", LedgerDirection.DEBIT, payable, "accrue seller payout"),
-                    Leg("seller_clearing", LedgerDirection.CREDIT, payable, "payout awaiting disbursement"),
-                ],
+                legs=legs,
             )
-            db.add(Payout(order_id=order.id, seller_id=order.seller_id, amount=payable,
+            db.add(Payout(order_id=order.id, seller_id=order.seller_id, amount=net,
                           status="pending", idempotency_key=idem))
 
     # Accrue the transport partner's payout the same way.

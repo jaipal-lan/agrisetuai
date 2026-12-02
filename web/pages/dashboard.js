@@ -2,9 +2,15 @@ import Link from "next/link";
 import { useRouter } from "next/router";
 import { useEffect, useState } from "react";
 
+import { TrendLine } from "../components/Charts";
 import { api, getUser } from "../lib/api";
 import { usePoll } from "../lib/hooks";
 import { useI18n } from "../lib/i18n";
+
+const TREND_TITLE = {
+  sales: "dash_trend_sales", spend: "dash_trend_spend",
+  handled: "dash_trend_handled", gmv: "dash_trend_gmv",
+};
 
 // Dashboard cards/actions/role come from the backend in English; map the known
 // labels to i18n keys so they follow the language switch (unknown → shown as-is).
@@ -21,6 +27,7 @@ const DASH_KEY = {
   "Earnings": "da_earnings", "Invoices": "da_invoices", "Market prices": "market_prices", "Browse market": "browse_market",
   "Post a requirement": "da_post_req", "Inspection jobs": "da_inspection_jobs", "Team console": "da_team_console",
   "Admin console": "da_admin_console", "Disputes & refunds": "da_disputes", "Delivery jobs": "da_delivery_jobs", "My earnings": "da_my_earnings",
+  "Control tower": "da_control_tower",
   "Farmer": "role_farmer", "Household buyer": "role_household", "Business buyer": "role_business",
   "Field agent": "role_field_agent", "Field leader": "role_field_leader", "Field manager": "role_field_manager",
   "Transport partner": "role_transport", "Superadmin": "role_superadmin",
@@ -32,9 +39,11 @@ export default function Dashboard() {
   const router = useRouter();
   const [me, setMe] = useState(null);
   const [data, setData] = useState(null);
+  const [trend, setTrend] = useState(null);
   const [err, setErr] = useState(null);
 
   useEffect(() => { setMe(getUser()); }, []);
+  useEffect(() => { api("/dashboard/trend").then(setTrend).catch(() => {}); }, []);
   usePoll(() => {
     api("/dashboard").then(setData).catch((e) => setErr(e.message));
   }, 15000);
@@ -89,6 +98,14 @@ export default function Dashboard() {
               </div>
             ))}
           </div>
+
+          {trend?.series && trend.series.some((p) => Number(p.value) > 0) && (
+            <div className="card" style={{ marginTop: 16 }}>
+              <h3 style={{ fontSize: 15, marginTop: 0 }}>{t(TREND_TITLE[trend.metric] || "dash_trend_gmv")}</h3>
+              <TrendLine series={trend.series.map((p) => ({ label: p.date, value: p.value }))}
+                unit={trend.unit} compact={trend.unit === "₹"} emptyText={t("adm_no_data")} />
+            </div>
+          )}
 
           <h2 style={{ marginTop: 24 }}>{t("quick_actions")}</h2>
           <div className="row" style={{ gap: 10, flexWrap: "wrap" }}>

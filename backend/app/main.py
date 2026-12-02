@@ -20,6 +20,8 @@ from app.api import (
     payments,
     prices,
     pricing,
+    push,
+    returns,
     reviews,
     rfqs,
     support,
@@ -86,6 +88,7 @@ for module in (
     auth, locations, catalog, listings, rfqs, offers, orders, agents,
     pricing, admin, prices, lots, media, support, logistics,
     carriers, transport, reviews, payments, dashboard, team, barcode, cron,
+    returns, push,
 ):
     app.include_router(module.router, prefix=API)
 

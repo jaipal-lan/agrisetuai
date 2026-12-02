@@ -1,3 +1,5 @@
+from datetime import timezone
+
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import Response
 from pydantic import BaseModel
@@ -11,7 +13,7 @@ from app.core.rbac import Role
 from app.models.catalog import Commodity
 from app.models.common import OrderStatus as S, utcnow
 from app.models.finance import Payout
-from app.models.order import Order, Shipment
+from app.models.order import Order, Shipment, ShipmentLocation
 
 router = APIRouter(prefix="/transport", tags=["transport"])
 
@@ -154,9 +156,25 @@ def post_location(order_id: int, body: LocationPing, user=Depends(_transport),
     if (shipment.carrier_id is not None and shipment.carrier_id != user.id
             and user.role == Role.TRANSPORT):
         raise HTTPException(403, "This delivery is assigned to another courier.")
+    prev_lat, prev_lng, prev_at = shipment.last_lat, shipment.last_lng, shipment.last_location_at
+    now = utcnow()
     shipment.last_lat = body.lat
     shipment.last_lng = body.lng
-    shipment.last_location_at = utcnow()
+    shipment.last_location_at = now
+
+    # Append to the persisted breadcrumb trail, throttled: skip a near-duplicate
+    # ping (< 20s AND < 50m from the previous point) so the trail stays bounded
+    # while still capturing real movement. The latest position above is unthrottled.
+    append = True
+    if prev_at is not None and prev_lat is not None and prev_lng is not None:
+        from app.services.distance import haversine_km
+        prev_at_aware = prev_at if prev_at.tzinfo else prev_at.replace(tzinfo=timezone.utc)
+        gap_s = (now - prev_at_aware).total_seconds()
+        moved_km = haversine_km(float(prev_lat), float(prev_lng), body.lat, body.lng)
+        if gap_s < 20 and moved_km < 0.05:
+            append = False
+    if append:
+        db.add(ShipmentLocation(shipment_id=shipment.id, lat=body.lat, lng=body.lng, at=now))
 
     # Ping the buyer once when the courier gets close to the delivery address.
     nearby_km = None

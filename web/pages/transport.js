@@ -55,13 +55,31 @@ export default function Transport() {
   // Stop the GPS watcher when leaving the page.
   useEffect(() => () => stopSharing(), []);
 
+  const [returns, setReturns] = useState(null);
   async function load() {
     try {
       setData(await api("/transport/jobs?include_done=true"));
       setEarn(await api("/transport/earnings"));
+      try { setReturns(await api("/returns")); } catch { /* role may not allow */ }
     } catch (e) {
       setErr(e.message);
     }
+  }
+
+  // Reverse-logistics next step for the transport/ops actor.
+  const RETURN_NEXT = {
+    requested: ["picked_up", "tr_return_pickup"],
+    pickup_scheduled: ["picked_up", "tr_return_pickup"],
+    picked_up: ["received", "tr_return_received"],
+    received: ["closed", "tr_return_close"],
+  };
+  async function returnStep(returnId, status) {
+    setBusy(true); setErr(null);
+    try {
+      await api(`/returns/${returnId}/status`, { method: "POST", body: { status } });
+      await load();
+    } catch (e) { setErr(e.message); }
+    finally { setBusy(false); }
   }
   useEffect(() => { setMe(getUser()); }, []);
   usePoll(load, 15000);
@@ -126,6 +144,28 @@ export default function Transport() {
             </div>
           );
         })
+      )}
+
+      {returns && returns.length > 0 && (
+        <div style={{ marginTop: 24 }}>
+          <h2 style={{ margin: "0 0 10px" }}>{t("tr_returns_title")}</h2>
+          {returns.map((r) => {
+            const next = RETURN_NEXT[r.status];
+            return (
+              <div className="card" key={r.id} style={{ marginBottom: 10 }}>
+                <div className="between">
+                  <Link href={`/order/${r.order_id}`}><b>{r.order_public_id || `#${r.order_id}`}</b></Link>
+                  <span className="badge grey">{t("rp_rs_" + r.status)}</span>
+                </div>
+                {next && (
+                  <div className="row" style={{ marginTop: 10 }}>
+                    <button disabled={busy} onClick={() => returnStep(r.id, next[0])}>{t(next[1])}</button>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
       )}
 
       {earn && (

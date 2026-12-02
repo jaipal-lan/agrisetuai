@@ -90,4 +90,21 @@ def send(
             recipient = db.get(User, user_id)
             if recipient is not None and recipient.phone:
                 whatsapp.send_text(recipient.phone, f"{title}\n{body}")
+
+    # Mirror the same transactional alerts to email (gated: no-op unless SMTP is
+    # configured) for recipients who have an email on file. Best-effort.
+    if not deferred and object_type in _WHATSAPP_OBJECTS:
+        from app.services import email as email_svc
+        if email_svc.enabled():
+            recipient = db.get(User, user_id)
+            if recipient is not None and getattr(recipient, "email", None):
+                email_svc.send_email(recipient.email, title, body)
+
+    # Mirror to the recipient's subscribed browsers via Web-Push (gated: no-op
+    # unless VAPID keys are set). Fires for every instant (non-deferred) alert the
+    # user wasn't muted on; dead subscriptions are pruned by the sender.
+    if not deferred:
+        from app.services import webpush
+        if webpush.configured():
+            webpush.send_to_user(db, user_id, title, body)
     return n

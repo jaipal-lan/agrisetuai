@@ -290,6 +290,9 @@ class RefundBody(BaseModel):
     amount: float | None = None  # default: remaining buyer_total
     reason_code: str = "partial_refund"
     note: str | None = None
+    # Explicit finance override: refund even though a return-required pickup is still
+    # open (e.g. goods written off, buyer keeps them). Leaves the return for ops to close.
+    force_return: bool = False
 
 
 def perform_refund(
@@ -301,15 +304,30 @@ def perform_refund(
     note: str | None = None,
     actor_id: int,
     idem: str | None = None,
+    enforce_return: bool = True,
 ) -> dict:
     """Post a balanced refund against an order's captured payment.
 
     Shared by the finance refund endpoint and dispute resolution so both paths
     reverse the original quote legs identically and keep the ledger balanced.
     Raises HTTPException on invalid state; commits on success.
+
+    For a return-required (staple) order with an open reverse pickup, the refund is
+    blocked until the goods are received or ops waive the return — unless the caller
+    passes enforce_return=False (an explicit finance override).
     """
     if order.quote is None or order.buyer_total is None:
         raise HTTPException(status.HTTP_409_CONFLICT, "Order has no captured quote")
+    if enforce_return:
+        from app.services import returns as returns_svc
+
+        blocking = returns_svc.refund_blocked_by_return(db, order)
+        if blocking is not None:
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                "This order's goods must be returned before a refund can be issued. "
+                f"Mark return {blocking.id} as received (or waive it) first.",
+            )
     paid = db.scalar(select(Payment).where(Payment.order_id == order.id, Payment.status == "paid"))
     if not paid:
         raise HTTPException(status.HTTP_409_CONFLICT, "No captured payment to refund")
@@ -408,5 +426,6 @@ def refund_order(
     return perform_refund(
         db, order, amount=body.amount, reason_code=body.reason_code,
         note=body.note, actor_id=user.id, idem=idempotency_key,
+        enforce_return=not body.force_return,
     )
 

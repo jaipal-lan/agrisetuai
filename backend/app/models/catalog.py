@@ -18,6 +18,14 @@ class Commodity(Base, TimestampMixin):
     unit: Mapped[str] = mapped_column(String(8), default="kg")
     # Handling class drives per-kg transport rate selection.
     handling_class: Mapped[str] = mapped_column(String(24), default="dry_grain")
+    # GST HSN code for this commodity (printed on the invoice; most unprocessed
+    # farm produce is GST-exempt but still carries an HSN). Blank = omitted.
+    hsn_code: Mapped[str | None] = mapped_column(String(12))
+    # Return policy on a verified defect:
+    #   "refund_only"      — refund, no physical return (default for perishables).
+    #   "return_required"  — the goods must be picked up before the refund releases.
+    #   None (auto)        — perishable -> refund_only, staple -> return_required.
+    return_policy: Mapped[str | None] = mapped_column(String(16))
     # Minimum order quantity for this product (superadmin-configurable). Justifies
     # inspection/packing/transport cost: e.g. rice 25 kg, dal 10 kg, chilli 5 kg.
     min_order_qty: Mapped[Decimal] = mapped_column(Numeric(12, 3), default=0)

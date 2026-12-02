@@ -3,15 +3,18 @@ import os
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 from fastapi.responses import FileResponse, RedirectResponse, Response
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.deps import get_current_user
 from app.core.ids import public_id
+from app.core.rbac import Role
 from app.core.security import verify_media_token
+from app.core import filetype
 from app.models.support import MediaObject
-from app.services import audit, storage
+from app.services import antivirus, audit, crop_triage, storage
 
 # Local on-disk prefix for PRIVATE files (KYC / ID docs). The public /media/file
 # route refuses this prefix, so private files are only reachable via /media/secure
@@ -68,6 +71,26 @@ def _media_type(ctype: str) -> str:
     return "image"
 
 
+def validate_bytes(raw: bytes, ctype: str) -> None:
+    """Shared upload gate used by /media/upload and registration-evidence upload.
+
+    1) Magic-byte sniff (always on): the real bytes must match the declared type,
+       so a spoofed Content-Type can't smuggle in a different file.
+    2) Malware scan (only when CLAMAV_HOST is set): a positive detection is
+       rejected; an unreachable scanner fails open (see services/antivirus.py).
+    Raises HTTPException(400) on failure. Caller must already have enforced the
+    type allowlist and size limit.
+    """
+    if not filetype.sniff_ok(ctype, raw):
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            "File contents don't match its type. Please upload a genuine file.",
+        )
+    clean, detail = antivirus.scan(raw)
+    if not clean:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "This file failed a malware scan.")
+
+
 @router.post("/upload")
 async def upload(
     file: UploadFile = File(...),
@@ -89,6 +112,7 @@ async def upload(
     limit = settings.media_video_max_bytes if ctype.startswith("video/") else settings.media_max_bytes
     if len(raw) > limit:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "File too large")
+    validate_bytes(raw, ctype)
     ext = _ALLOWED[ctype]
     fname = f"{public_id('MED', 10).lower()}.{ext}"
     # Prefer Cloudinary (permanent CDN URL); fall back to local disk for dev.
@@ -126,8 +150,22 @@ async def upload(
         "checksum": hashlib.sha256(raw).hexdigest(),
         "size_bytes": len(raw),
         "content_type": ctype,
-        "note": "Pilot stores files on local disk. Swap for signed object-storage URLs in production.",
+        "storage": "cloudinary" if storage.configured() else "local",
     }
+
+
+@router.get("/triage")
+def triage(object_key: str, user=Depends(get_current_user), db: Session = Depends(get_db)):
+    """Indicative triage for an uploaded crop image: exact-duplicate detection now,
+    and gated vision likelihoods when a model is configured. Never a diagnosis.
+    Visible to the image's owner and to field staff."""
+    media = db.scalar(select(MediaObject).where(MediaObject.object_key == object_key))
+    if media is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Media not found")
+    staff = user.role in (Role.SUPERADMIN, Role.FIELD_MANAGER, Role.FIELD_LEADER, Role.FIELD_AGENT)
+    if media.owner_id != user.id and not staff:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Not permitted for this media")
+    return crop_triage.triage(db, media)
 
 
 def _serve_local(object_key: str):
