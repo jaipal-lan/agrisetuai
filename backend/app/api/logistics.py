@@ -102,13 +102,30 @@ def control_tower(limit: int = 30, user=Depends(_ops), db: Session = Depends(get
         ship_by_order = {s.order_id: s for s in db.scalars(
             select(Shipment).where(Shipment.order_id.in_([o.id for o in orders])))}
 
+    # Batch the lookups the loop (and the per-order suggestion below) would otherwise
+    # repeat per row: destination mandals in one query, and every carrier plus its
+    # active load once — reused for both the suggestions and the carrier-load panel.
+    mandal_ids = set()
+    for o in orders:
+        t = o.accepted_terms or {}
+        mid = t.get("destination_mandal_id") or t.get("mandal_id")
+        if mid:
+            mandal_ids.add(mid)
+    mandal_by_id = {}
+    if mandal_ids:
+        mandal_by_id = {m.id: m for m in db.scalars(select(Mandal).where(Mandal.id.in_(mandal_ids)))}
+    all_carriers = list(db.scalars(select(Carrier).order_by(Carrier.name)))
+    loads = dispatch.active_loads(db)
+
     counts = {"awaiting_courier": 0, "ready_for_pickup": 0, "in_transit": 0,
               "delivered_pending": 0, "held_at_warehouse": 0}
     awaiting, in_transit, exceptions = [], [], []
 
     for o in orders:
         sh = ship_by_order.get(o.id)
-        dest = dispatch.destination_mandal(db, o)
+        t = o.accepted_terms or {}
+        mid = t.get("destination_mandal_id") or t.get("mandal_id")
+        dest = mandal_by_id.get(mid) if mid else None
         dest_name = dest.name if dest else None
 
         if o.status == S.DELIVERY_FAILED:
@@ -150,8 +167,8 @@ def control_tower(limit: int = 30, user=Depends(_ops), db: Session = Depends(get
     in_transit.sort(key=lambda r: (not r["stale_gps"], -(r["last_ping_hours"] or 0)))
     awaiting = awaiting[:limit]
     for row in awaiting:  # fill suggested carrier only for the rows we return
-        o = db.get(Order, row["order_id"])
-        best = dispatch.best_carrier(db, o) if o else None
+        o = db.get(Order, row["order_id"])  # already loaded above — served from the identity map
+        best = dispatch.best_carrier(db, o, loads=loads, carriers=all_carriers) if o else None
         if best:
             row["suggestion"] = {"carrier_id": best["carrier_id"], "name": best["name"]}
 
@@ -159,8 +176,8 @@ def control_tower(limit: int = 30, user=Depends(_ops), db: Session = Depends(get
         "carrier_id": c.id, "name": c.name, "code": c.code, "active": bool(c.active),
         "kyc_status": c.kyc_status,
         "rating": float(c.rating) if c.rating is not None else None,
-        "active_load": dispatch.active_load(db, c.id),
-    } for c in db.scalars(select(Carrier).order_by(Carrier.name))]
+        "active_load": loads.get(c.id, 0),
+    } for c in all_carriers]
 
     return {
         "pipeline": counts,
