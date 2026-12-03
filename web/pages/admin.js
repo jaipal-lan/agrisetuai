@@ -42,6 +42,11 @@ export default function Admin() {
     service_fee_pct: "0",
     inspection_fee: "300",
     packing_fee: "500",
+    volume_tiers: [
+      { min_kg: "100", discount_pct: "5" },
+      { min_kg: "500", discount_pct: "12" },
+      { min_kg: "2000", discount_pct: "20" },
+    ],
     reason: "",
   });
   const [sim, setSim] = useState(null);
@@ -75,6 +80,10 @@ export default function Admin() {
   const [userRole, setUserRole] = useState("");
 
   const set = (k, v) => setDraft((d) => ({ ...d, [k]: v }));
+  const setTier = (i, k, v) =>
+    setDraft((d) => ({ ...d, volume_tiers: d.volume_tiers.map((tr, j) => (j === i ? { ...tr, [k]: v } : tr)) }));
+  const addTier = () => setDraft((d) => ({ ...d, volume_tiers: [...d.volume_tiers, { min_kg: "", discount_pct: "" }] }));
+  const removeTier = (i) => setDraft((d) => ({ ...d, volume_tiers: d.volume_tiers.filter((_, j) => j !== i) }));
   const setA = (k, v) => setAnn((a) => ({ ...a, [k]: v }));
   const setC = (k, v) => setNewCarrier((c) => ({ ...c, [k]: v }));
 
@@ -408,6 +417,9 @@ export default function Admin() {
       service_fee_pct: Number(draft.service_fee_pct),
       inspection_fee: Number(draft.inspection_fee),
       packing_fee: Number(draft.packing_fee),
+      volume_tiers: draft.volume_tiers
+        .filter((tr) => tr.min_kg !== "" && tr.discount_pct !== "")
+        .map((tr) => ({ min_kg: Number(tr.min_kg), discount_pct: Number(tr.discount_pct) })),
       reason: draft.reason || undefined,
     };
   }
@@ -533,6 +545,20 @@ export default function Admin() {
             </div>
           ))}
         </div>
+        <div style={{ marginTop: 14 }}>
+          <label>{t("adm_vol_tiers")}</label>
+          <p className="muted" style={{ marginTop: 2, fontSize: 13 }}>{t("adm_vol_tiers_help")}</p>
+          {draft.volume_tiers.map((tr, i) => (
+            <div key={i} className="row" style={{ gap: 8, marginBottom: 6, alignItems: "center" }}>
+              <input style={{ flex: "1 1 120px" }} inputMode="decimal" placeholder={t("adm_vol_min_kg")}
+                     value={tr.min_kg} onChange={(e) => setTier(i, "min_kg", e.target.value)} />
+              <input style={{ flex: "1 1 120px" }} inputMode="decimal" placeholder={t("adm_vol_discount")}
+                     value={tr.discount_pct} onChange={(e) => setTier(i, "discount_pct", e.target.value)} />
+              <button className="ghost" type="button" onClick={() => removeTier(i)}>{t("adm_vol_remove")}</button>
+            </div>
+          ))}
+          <button className="ghost" type="button" onClick={addTier}>{t("adm_vol_add")}</button>
+        </div>
         <label>{t("adm_reason")}</label>
         <input value={draft.reason} onChange={(e) => set("reason", e.target.value)} />
         <div className="row" style={{ marginTop: 16 }}>
@@ -545,6 +571,9 @@ export default function Admin() {
             {t("adm_sim_pre")} <b>₹{sim.buyer_total}</b>
             {" "}({t("adm_sim_transport")} ₹{sim.transport_charge}, {t("adm_sim_service")} ₹{sim.service_fee})
             {sim.seller_commission !== undefined && <> · {t("adm_sim_commission")} ₹{sim.seller_commission}</>}
+            {sim.volume_discount !== undefined && Number(sim.volume_discount) > 0 && (
+              <> · {t("adm_sim_volume")} −₹{sim.volume_discount} ({sim.volume_discount_pct}%)</>
+            )}
           </div>
         )}
       </div>

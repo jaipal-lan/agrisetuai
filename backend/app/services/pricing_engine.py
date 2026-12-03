@@ -5,7 +5,7 @@ display the server's breakdown. The same function powers the admin "simulate"
 preview and live order quoting, so previews match real charges exactly.
 """
 from dataclasses import asdict, dataclass
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 
 from app.core.money import money, qty
 from app.models.pricing import PricingRule
@@ -34,11 +34,38 @@ class QuoteInput:
     commission_discount_pct: Decimal = Decimal("0")
 
 
+def volume_discount_pct_for(tiers, billable_kg) -> Decimal:
+    """Pick the bulk-discount percentage for an order's weight: the highest tier
+    whose `min_kg` the order meets. Returns 0 when there is no ladder or no tier
+    applies. Malformed tiers are skipped, never raised on (pricing must not break)."""
+    if not tiers:
+        return Decimal("0")
+    try:
+        bk = Decimal(str(billable_kg))
+    except (TypeError, ValueError, InvalidOperation):
+        return Decimal("0")
+    best = Decimal("0")
+    for t in tiers:
+        if not isinstance(t, dict):
+            continue
+        try:
+            min_kg = Decimal(str(t.get("min_kg", 0)))
+            pct = Decimal(str(t.get("discount_pct", 0)))
+        except (TypeError, ValueError, InvalidOperation):
+            continue
+        if bk >= min_kg and pct > best:
+            best = pct
+    return max(Decimal("0"), min(Decimal("100"), best))
+
+
 @dataclass
 class Quote:
     currency: str
     rule_version: int
     product_value: str
+    volume_discount_pct: str
+    volume_discount: str
+    net_product_value: str
     packing_fee: str
     inspection_fee: str
     transport_charge: str
@@ -68,7 +95,15 @@ def _transport(rule: PricingRule, inp: QuoteInput) -> Decimal:
 
 
 def compute(rule: PricingRule, inp: QuoteInput) -> Quote:
-    product_value = money(inp.product_value)
+    gross_product_value = money(inp.product_value)
+    # Bulk volume ladder: discount the product price for large orders (the seller's
+    # bulk concession). Applied to BOTH sides — buyer pays less, seller receives less
+    # — so it is a genuine lower unit price, not a fee, and the ledger is unaffected.
+    # Every downstream amount (service fee, commission, totals) uses the net value.
+    vol_pct = volume_discount_pct_for(getattr(rule, "volume_tiers", None), inp.billable_kg)
+    volume_discount = money(gross_product_value * vol_pct / Decimal("100"))
+    product_value = gross_product_value - volume_discount
+
     packing = money(rule.packing_fee) if inp.include_packing else money(0)
     inspection = money(rule.inspection_fee) if inp.include_inspection else money(0)
     transport = _transport(rule, inp)
@@ -107,7 +142,10 @@ def compute(rule: PricingRule, inp: QuoteInput) -> Quote:
     return Quote(
         currency=rule.currency,
         rule_version=rule.version,
-        product_value=str(product_value),
+        product_value=str(gross_product_value),
+        volume_discount_pct=str(vol_pct),
+        volume_discount=str(volume_discount),
+        net_product_value=str(product_value),
         packing_fee=str(packing),
         inspection_fee=str(inspection),
         transport_charge=str(transport),

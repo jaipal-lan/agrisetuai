@@ -52,6 +52,13 @@ class PricingRule(Base, TimestampMixin):
 
     surcharges: Mapped[dict | None] = mapped_column(JSON)
 
+    # Bulk volume-discount ladder: a list of {"min_kg", "discount_pct"} tiers. The
+    # highest tier whose min_kg <= the order's billable weight discounts the product
+    # price (the seller's bulk concession), so business/bulk buyers reach near- or
+    # below-market delivered prices. Empty/None = no ladder. Superadmin-edited via
+    # the versioned draft -> simulate -> publish flow.
+    volume_tiers: Mapped[list | None] = mapped_column(JSON)
+
     effective_from: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     effective_to: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
