@@ -368,6 +368,11 @@ def seed_pricing(db: Session) -> None:
         max_transport_charge=None, seller_commission_pct=0.7, service_fee_pct=3.0,
         service_fee_flat=0, service_fee_payer="buyer", inspection_fee=300, packing_fee=500,
         tax_pct=18.0, effective_from=utcnow(),
+        # Sample bulk volume-discount ladder (superadmin-editable via draft/publish):
+        # bulk orders earn a lower unit price, reaching near-/below-market delivered
+        # cost. Tune the thresholds and percentages for the real tariff.
+        volume_tiers=[{"min_kg": 100, "discount_pct": 5}, {"min_kg": 500, "discount_pct": 12},
+                      {"min_kg": 2000, "discount_pct": 20}],
         reason="Approved tariff — 0.7% seller commission, 3% buyer service fee, 18% GST on platform services (produce transport exempt)",
     )
     db.add(rule)

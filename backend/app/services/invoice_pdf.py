@@ -134,6 +134,9 @@ def build_invoice_pdf(*, order, buyer_name: str, seller_name: str,
         pdf.cell(0, 7, _money(value), align="R", new_x="LMARGIN", new_y="NEXT")
 
     row("Product value", q.get("product_value", 0))
+    if float(q.get("volume_discount", 0) or 0):
+        row(f"Volume discount ({q.get('volume_discount_pct', '0')}%)",
+            -float(q.get("volume_discount", 0)))
     if float(q.get("packing_fee", 0) or 0):
         row("Packing", q.get("packing_fee", 0))
     if float(q.get("inspection_fee", 0) or 0):

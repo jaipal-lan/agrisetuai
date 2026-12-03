@@ -540,14 +540,20 @@ def run():
     check("transport 1030.00", q["transport_charge"] == "1030.00")
     # Approved tariff: buyer pays logistics + a 3% service fee; GST 18% on platform
     # services (produce transport exempt); platform takes a 0.7% seller commission.
-    check("buyer service fee 3% = 360.00", q["service_fee"] == "360.00")
-    check("seller commission 0.7% = 84.00", q["seller_commission"] == "84.00")
-    # GST 18% on inspection 300 + packing 500 + service fee 360 = 1160 -> 208.80
-    check("GST 18% on services = 208.80", q["tax"] == "208.80")
-    # buyer_total = 12000 + 500 + 300 + 1030 + 208.80 (GST) + 360 (service fee) = 14398.80
-    check("buyer total 14398.80", q["buyer_total"] == "14398.80")
-    # seller receives 12000 - 84 commission = 11916
-    check("seller payable 11916.00", q["seller_payable"] == "11916.00")
+    # Volume ladder is live (sample tiers): 500 kg hits the 12% tier, so product
+    # 12000 is discounted to a net 10560 and every downstream amount follows.
+    check("volume ladder applies the 12% tier at 500 kg",
+          q["volume_discount_pct"] == "12" and q["volume_discount"] == "1440.00"
+          and q["net_product_value"] == "10560.00")
+    # Fees compute on the NET (discounted) product value.
+    check("buyer service fee 3% of net = 316.80", q["service_fee"] == "316.80")
+    check("seller commission 0.7% of net = 73.92", q["seller_commission"] == "73.92")
+    # GST 18% on inspection 300 + packing 500 + service fee 316.80 = 1116.80 -> 201.02
+    check("GST 18% on services = 201.02", q["tax"] == "201.02")
+    # buyer_total = 10560 (net) + 500 + 300 + 1030 + 201.02 (GST) + 316.80 (service fee) = 12907.82
+    check("buyer total 12907.82", q["buyer_total"] == "12907.82")
+    # seller receives 10560 net - 73.92 commission = 10486.08
+    check("seller payable 10486.08", q["seller_payable"] == "10486.08")
     check("explicit route_km recorded as override", q.get("route_km_source") == "override")
 
     print("\n== Logistics / distance routing ==")
@@ -597,11 +603,11 @@ def run():
     print("\n== Ledger integrity ==")
     acct = client.get("/api/admin/ledger/accounts", headers=hdr(superadmin)).json()
     check("ledger balanced after payment", acct["balanced"] is True)
-    # Seller proceeds net of the 0.7% commission (12000 - 84).
-    check("seller_payable credited 11916", acct["accounts"].get("seller_payable") == "11916.00")
-    # Platform earns the 0.7% commission (84) + the 3% service fee (360) = 444.
-    check("platform_revenue = commission + service fee = 444",
-          acct["accounts"].get("platform_revenue") == "444.00")
+    # Seller proceeds net of the volume discount and the 0.7% commission (10560 - 73.92).
+    check("seller_payable credited 10486.08", acct["accounts"].get("seller_payable") == "10486.08")
+    # Platform earns the 0.7% commission (73.92) + the 3% service fee (316.80) = 390.72.
+    check("platform_revenue = commission + service fee = 390.72",
+          acct["accounts"].get("platform_revenue") == "390.72")
 
     print("\n== Packing, shipment, delivery, settlement ==")
     r = client.post(f"/api/orders/{order_id}/packing-complete", headers=hdr(agent),
@@ -1010,6 +1016,33 @@ def run():
     check("simulate transport 900.00", sim["transport_charge"] == "900.00")
     r = client.post(f"/api/admin/pricing-rules/{draft_id}/publish", headers=hdr(superadmin))
     check("rule published", r.json()["status"] == "published")
+
+    # Volume-discount ladder: superadmin configures tiers; a bulk order earns the
+    # discount, a small one does not, and the invalid tier is rejected.
+    vt = client.post("/api/admin/pricing-rules/draft", headers=hdr(superadmin), json={
+        "rate_per_kg": 0.8, "rate_per_km": 12, "min_transport_charge": 300, "fixed_pickup_fee": 150,
+        "seller_commission_pct": 0.7, "service_fee_pct": 3, "inspection_fee": 300, "packing_fee": 500,
+        "tax_pct": 18, "volume_tiers": [{"min_kg": 100, "discount_pct": 5}, {"min_kg": 2000, "discount_pct": 20}],
+        "reason": "add volume ladder"})
+    check("draft accepts a superadmin-set volume ladder",
+          vt.status_code == 201 and len(vt.json()["volume_tiers"]) == 2)
+    vt_id = vt.json()["id"]
+    big = client.post(f"/api/admin/pricing-rules/{vt_id}/simulate", headers=hdr(superadmin),
+                      json={"product_value": 46000, "billable_kg": 2000, "route_km": 60}).json()
+    check("bulk order earns the top tier (20%) off the product",
+          big["volume_discount_pct"] == "20" and big["volume_discount"] == "9200.00"
+          and big["net_product_value"] == "36800.00")
+    expect = (float(big["net_product_value"]) + float(big["packing_fee"]) + float(big["inspection_fee"])
+              + float(big["transport_charge"]) + float(big["service_fee"]) + float(big["tax"]))
+    check("buyer total reflects the discounted (net) product price",
+          abs(float(big["buyer_total"]) - expect) < 0.01)
+    small = client.post(f"/api/admin/pricing-rules/{vt_id}/simulate", headers=hdr(superadmin),
+                        json={"product_value": 990, "billable_kg": 10, "route_km": 60}).json()
+    check("a small order gets no volume discount",
+          small["volume_discount_pct"] == "0" and small["net_product_value"] == "990.00")
+    bad = client.post("/api/admin/pricing-rules/draft", headers=hdr(superadmin),
+                      json={"volume_tiers": [{"min_kg": 100, "discount_pct": 150}]})
+    check("pricing draft rejects a tier discount over 100% (422)", bad.status_code == 422)
 
     # Pricing drafts with impossible values are rejected before they can price orders.
     r = client.post("/api/admin/pricing-rules/draft", headers=hdr(superadmin),

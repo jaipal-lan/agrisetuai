@@ -37,6 +37,8 @@ class RuleDraft(BaseModel):
     packing_fee: float = 0
     tax_pct: float = 0
     surcharges: dict | None = None
+    # Bulk volume-discount ladder: [{"min_kg": 100, "discount_pct": 5}, ...].
+    volume_tiers: list[dict] | None = None
     reason: str | None = None
     requires_second_approval: bool = False
 
@@ -66,6 +68,14 @@ class RuleDraft(BaseModel):
                 raise ValueError("Maximum transport charge cannot be below the minimum.")
         if self.service_fee_payer not in ("buyer", "seller"):
             raise ValueError("Service fee payer must be buyer or seller.")
+        if self.volume_tiers is not None:
+            for tier in self.volume_tiers:
+                if not isinstance(tier, dict) or "min_kg" not in tier or "discount_pct" not in tier:
+                    raise ValueError("Each volume tier needs min_kg and discount_pct.")
+                if float(tier["min_kg"]) < 0:
+                    raise ValueError("Volume tier min_kg cannot be negative.")
+                if not (0 <= float(tier["discount_pct"]) <= 100):
+                    raise ValueError("Volume tier discount_pct must be between 0 and 100.")
         return self
 
 
@@ -97,6 +107,7 @@ def _rule_json(r: PricingRule) -> dict:
         "inspection_fee": str(r.inspection_fee),
         "packing_fee": str(r.packing_fee),
         "tax_pct": str(r.tax_pct),
+        "volume_tiers": r.volume_tiers or [],
         "effective_from": r.effective_from.isoformat() if r.effective_from else None,
         "reason": r.reason,
     }
