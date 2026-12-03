@@ -53,6 +53,8 @@ export default function Admin() {
   const [ops, setOps] = useState(null);
   const [series, setSeries] = useState(null);
   const [risk, setRisk] = useState(null);
+  const [recon, setRecon] = useState(null);
+  const [reconMsg, setReconMsg] = useState(null);
   const [range, setRange] = useState({ from: "", to: "" });
   const [kyc, setKyc] = useState([]);
   const [ann, setAnn] = useState({ title: "", body: "", audience: "all" });
@@ -137,14 +139,39 @@ export default function Admin() {
   async function loadReports() {
     try {
       const qs = rangeQS();
-      const [rep, op, ser, rsk] = await Promise.all([
+      const [rep, op, ser, rsk, rec] = await Promise.all([
         api(`/admin/reports${qs}`), api(`/admin/ops-report${qs}`), api("/admin/gmv-series?days=30"),
-        api("/admin/risk-flags"),
+        api("/admin/risk-flags"), api("/admin/payments/exceptions"),
       ]);
       setReports(rep);
       setOps(op);
       setSeries(ser);
       setRisk(rsk);
+      setRecon(rec);
+    } catch (e) {
+      setErr(e.message);
+    }
+  }
+
+  async function runReconcile() {
+    setReconMsg(null);
+    setErr(null);
+    try {
+      const r = await api("/admin/payments/reconcile", { method: "POST" });
+      setReconMsg(t("adm_recon_ran")
+        .replace("{open}", r.exceptions.open)
+        .replace("{cleared}", r.cleared));
+      loadReports();
+    } catch (e) {
+      setErr(e.message);
+    }
+  }
+
+  async function resolveException(id) {
+    setErr(null);
+    try {
+      await api(`/admin/payments/exceptions/${id}/resolve`, { method: "POST", body: {} });
+      loadReports();
     } catch (e) {
       setErr(e.message);
     }
@@ -428,6 +455,8 @@ export default function Admin() {
   const gate = roleGate(me, GROUPS.staff, { label: "the admin console" });
   if (gate) return gate;
 
+  const canFinance = me?.role === "superadmin" || me?.role === "field_manager";
+
   return (
     <div>
       <h1>{t("admin")}</h1>
@@ -575,6 +604,65 @@ export default function Admin() {
                       <td>{t(`adm_risk_t_${f.type}`)}</td>
                       <td>{f.public_id || f.label || `${f.entity_type}#${f.entity_id}`}</td>
                       <td className="muted">{(f.reasons || []).join("; ")}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </>
+      )}
+
+      {recon && (
+        <>
+          <div className="between">
+            <h2>
+              {t("adm_recon_title")}{" "}
+              {recon.counts.open > 0 && (
+                <span className="badge" style={{ background: "var(--amber-600)", color: "#fff" }}>
+                  {recon.counts.open}
+                </span>
+              )}
+            </h2>
+            {canFinance && (
+              <button className="ghost" onClick={runReconcile}>{t("adm_recon_run")}</button>
+            )}
+          </div>
+          <p className="muted" style={{ marginTop: 0 }}>{t("adm_recon_sub")}</p>
+          {reconMsg && <p className="muted">{reconMsg}</p>}
+          {recon.exceptions.length === 0 ? (
+            <p className="muted">{t("adm_recon_none")}</p>
+          ) : (
+            <div style={{ overflowX: "auto" }}>
+              <table>
+                <thead>
+                  <tr>
+                    <th>{t("adm_recon_severity")}</th><th>{t("adm_recon_type")}</th>
+                    <th>{t("adm_recon_entity")}</th><th>{t("adm_recon_detail")}</th>
+                    <th>{t("adm_recon_amount")}</th>
+                    {canFinance && <th />}
+                  </tr>
+                </thead>
+                <tbody>
+                  {recon.exceptions.map((e) => (
+                    <tr key={e.id}>
+                      <td>
+                        <span className="badge" style={{
+                          background: e.severity === "critical" ? "var(--amber-600)" : "var(--line)",
+                          color: e.severity === "critical" ? "#fff" : "var(--ink)",
+                        }}>{t(`adm_recon_sev_${e.severity}`)}</span>
+                      </td>
+                      <td>{t(`adm_recon_k_${e.kind}`)}</td>
+                      <td>{e.order_public_id || e.reference || "—"}</td>
+                      <td className="muted">{e.detail}</td>
+                      <td>{e.amount != null ? `₹${e.amount}` : "—"}</td>
+                      {canFinance && (
+                        <td>
+                          <button className="ghost" onClick={() => resolveException(e.id)}>
+                            {t("adm_recon_resolve")}
+                          </button>
+                        </td>
+                      )}
                     </tr>
                   ))}
                 </tbody>

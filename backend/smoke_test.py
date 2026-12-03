@@ -2369,6 +2369,59 @@ def run():
     check("seller reputation endpoint returns rating + fulfilment",
           "rating" in rep and "fulfilment" in rep and "reliability_pct" in rep["fulfilment"])
 
+    print("\n== Payment/settlement reconciliation + exception queue ==")
+    rc = client.post("/api/admin/payments/reconcile", headers=hdr(superadmin)).json()
+    if rc["exceptions"]["open"]:  # diagnostic: surface anything unexpected on a clean run
+        import pprint
+        pprint.pprint(client.get("/api/admin/payments/exceptions",
+                                 headers=hdr(superadmin)).json()["exceptions"])
+    check("reconciliation reports a balanced ledger", rc["ledger"]["balanced"] is True)
+    check("a clean ledger yields zero open exceptions", rc["exceptions"]["open"] == 0)
+    check("exceptions queue is empty",
+          client.get("/api/admin/payments/exceptions", headers=hdr(superadmin)).json()["exceptions"] == [])
+    check("reconcile is finance-only (farmer blocked)",
+          client.post("/api/admin/payments/reconcile", headers=hdr(farmer)).status_code in (401, 403))
+
+    # Inject an out-of-band unbalanced ledger row and prove reconciliation catches it.
+    from sqlalchemy import select as _sel
+    from app.core.database import SessionLocal
+    from app.models.common import LedgerDirection, utcnow
+    from app.models.finance import LedgerEntry
+    _s = SessionLocal()
+    _s.add(LedgerEntry(txn_group="recon-smoke-bad", order_id=None, account="seller_payable",
+                       direction=LedgerDirection.DEBIT, amount=123.45, currency="INR",
+                       memo="injected fault", at=utcnow()))
+    _s.commit()
+    _s.close()
+    rc2 = client.post("/api/admin/payments/reconcile", headers=hdr(superadmin)).json()
+    check("reconciliation detects the unbalanced ledger",
+          rc2["ledger"]["balanced"] is False and rc2["exceptions"]["open"] >= 1
+          and rc2["exceptions"]["critical"] >= 1 and rc2["new"] >= 1)
+    exc = client.get("/api/admin/payments/exceptions", headers=hdr(superadmin)).json()
+    bad = next((e for e in exc["exceptions"] if e["reference"] == "recon-smoke-bad"), None)
+    check("the unbalanced txn surfaces as a critical exception",
+          bad is not None and bad["kind"] == "unbalanced_txn" and bad["severity"] == "critical")
+    check("exceptions list is staff-readable but resolve is finance-only",
+          client.get("/api/admin/payments/exceptions", headers=hdr(agent)).status_code in (401, 403)
+          and client.post(f"/api/admin/payments/exceptions/{bad['id']}/resolve",
+                          headers=hdr(farmer), json={}).status_code in (401, 403))
+    rr = client.post(f"/api/admin/payments/exceptions/{bad['id']}/resolve",
+                     headers=hdr(superadmin), json={"note": "known injected test fault"})
+    check("staff resolve an exception", rr.status_code == 200 and rr.json()["status"] == "resolved")
+
+    # Remove the fault; re-running clears live issues but leaves the resolved one resolved.
+    _s = SessionLocal()
+    _bad = _s.scalar(_sel(LedgerEntry).where(LedgerEntry.txn_group == "recon-smoke-bad"))
+    _s.delete(_bad)
+    _s.commit()
+    _s.close()
+    rc3 = client.post("/api/admin/payments/reconcile", headers=hdr(superadmin)).json()
+    check("ledger balances again once the fault is removed", rc3["ledger"]["balanced"] is True)
+    open_now = client.get("/api/admin/payments/exceptions?status=open",
+                          headers=hdr(superadmin)).json()["exceptions"]
+    check("a resolved-and-gone exception does not reappear as open",
+          all(e["reference"] != "recon-smoke-bad" for e in open_now))
+
     print(f"\n==== {_checks['pass']} passed, {_checks['fail']} failed ====")
     return _checks["fail"] == 0
 

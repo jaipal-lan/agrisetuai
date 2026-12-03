@@ -16,13 +16,13 @@ from app.models.audit import AuditLog
 from app.models.catalog import Commodity
 from app.models.common import LedgerDirection
 from app.models.common import OrderStatus as S
-from app.models.finance import LedgerEntry, Payout, PayoutBatch, WithdrawalRequest
+from app.models.finance import LedgerEntry, Payout, PayoutBatch, ReconException, WithdrawalRequest
 from app.models.location import District, Mandal, State
 from app.models.marketplace import Listing, Offer, RFQ
 from app.models.order import Inspection, Order
 from app.models.support import Dispute, SupportTicket
 from app.models.user import AgentProfile, BuyerProfile, FarmerProfile, Organisation, User
-from app.services import audit, fraud, kyc, ledger, notify
+from app.services import audit, fraud, kyc, ledger, notify, reconcile
 from app.services.ledger import Leg
 
 router = APIRouter(prefix="/admin", tags=["admin"])
@@ -651,6 +651,64 @@ def run_payout_batch(body: PayoutRun, user=Depends(_finance), db: Session = Depe
     return {"batch": batch.public_id, "payout_count": len(pending),
             "total_amount": str(total), "held_unverified": held,
             "held_unverified_identity": held_identity}
+
+
+# --- Payment / settlement reconciliation + exception queue -----------------
+
+class ReconResolve(BaseModel):
+    note: str | None = None
+
+
+@router.post("/payments/reconcile")
+def run_reconciliation(user=Depends(_finance), db: Session = Depends(get_db)):
+    """Reconcile payments & payouts against the ledger and refresh the exception
+    queue. Read-only over money (moves no funds). Returns a run summary."""
+    summary = reconcile.run(db)
+    audit.record(db, actor_id=user.id, action="payments.reconcile", object_type="recon_run",
+                 object_id=summary["run_id"], new_values=summary["exceptions"])
+    db.commit()
+    return summary
+
+
+@router.get("/payments/exceptions")
+def payment_exceptions(status_filter: str = Query("open", alias="status"),
+                       user=Depends(_staff), db: Session = Depends(get_db)):
+    """Reconciliation exceptions for staff review (most severe first).
+    status=open (default) | resolved | cleared | all."""
+    stmt = select(ReconException).order_by(
+        ReconException.severity.asc(), ReconException.id.desc())  # 'critical' < 'warning'
+    if status_filter != "all":
+        stmt = stmt.where(ReconException.status == status_filter)
+    rows = list(db.scalars(stmt))
+    open_rows = db.scalars(select(ReconException).where(ReconException.status == "open"))
+    open_rows = list(open_rows)
+    return {
+        "exceptions": [reconcile.to_json(db, e) for e in rows],
+        "counts": {
+            "open": len(open_rows),
+            "critical": sum(1 for r in open_rows if r.severity == "critical"),
+            "warning": sum(1 for r in open_rows if r.severity == "warning"),
+        },
+    }
+
+
+@router.post("/payments/exceptions/{exc_id}/resolve")
+def resolve_exception(exc_id: int, body: ReconResolve, user=Depends(_finance),
+                      db: Session = Depends(get_db)):
+    """Mark a reconciliation exception resolved (after an operator has investigated
+    and corrected or accepted it). If the underlying issue recurs, a later run
+    reopens it."""
+    e = db.get(ReconException, exc_id)
+    if e is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Exception not found")
+    e.status = "resolved"
+    e.resolved_by = user.id
+    e.resolved_at = datetime.now(timezone.utc)
+    e.resolution_note = body.note
+    audit.record(db, actor_id=user.id, action="recon.resolve", object_type="recon_exception",
+                 object_id=str(e.id), new_values={"note": body.note})
+    db.commit()
+    return reconcile.to_json(db, e)
 
 
 # --- Farmer withdrawal requests (finance approves -> disburse) -------------

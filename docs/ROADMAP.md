@@ -73,7 +73,22 @@ Ordered by dependency and PRD risk-gating.
 ### Phase C — payments for real
 - [ ] Marketplace-capable provider (split settlement, seller payouts, webhooks).
       **Launch gate:** legal + provider review before holding any customer funds.
-- [ ] Signed webhook verification + reconciliation jobs + exception queue.
+      (Razorpay scaffolding — signed intents, payout records — is in place; what
+      remains is the legal/escrow clearance to hold real funds, not code.)
+- [x] Signed webhook verification + reconciliation jobs + exception queue.
+      Webhook confirmations are HMAC-SHA256 signature-verified and fail-closed in
+      production (`payments.verify_webhook`, `POST /payments/webhook`). Payment &
+      settlement reconciliation (`app/services/reconcile.py`) cross-checks
+      Payments and Payouts against the ledger — the financial source of truth —
+      and records anything that doesn't tie out (unbalanced txn, paid order with
+      no payment, payment/payout without ledger, orphan payment/payout, negative
+      clearing) into a staff-reviewed exception queue (`recon_exceptions`,
+      migration `a1c3e5b7d9f2`). Read-only over money, so it is safe against the
+      current mock and is the net to have before a real provider is switched on.
+      Runs nightly (scheduler) + on demand (`POST /admin/payments/reconcile`);
+      `GET /admin/payments/exceptions` + resolve, surfaced in the admin
+      "Payment reconciliation" panel. Each run is idempotent (dedupe + auto-clear
+      + reopen-on-recurrence). Smoke +10.
 
 ### Phase D — logistics & ops
 - [x] Configurable distance source + serviceability (`app/services/distance.py`,
