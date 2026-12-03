@@ -148,5 +148,9 @@ alongside the existing off-app channels (gated WhatsApp, gated SMTP email).
 ## Known simplifications in the current build
 - Payment provider is a mock with the same idempotent, ledger-backed shape as a
   real one, to keep the swap isolated.
-- Transport distance (`route_km`) is passed in, not yet computed from a maps API.
+- Transport distance (`route_km`) defaults to a haversine estimate (mandal
+  centroids × `road_distance_factor`) for the pilot. A real maps/routing provider
+  (OSRM / Google / Mapbox) is wired behind `route_km_between`, gated on
+  `distance_provider` + its credential, and fails open to haversine — so turning
+  it on is config, not code.
 - Row locks (`with_for_update`) are no-ops on SQLite; real on Postgres.
