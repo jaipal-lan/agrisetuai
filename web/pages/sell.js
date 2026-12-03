@@ -10,6 +10,7 @@ import { useI18n } from "../lib/i18n";
 import { GROUPS, roleGate } from "../lib/roles";
 
 const UNITS = [["kg", "un_kg"], ["quintal", "un_quintal"], ["piece", "un_piece"], ["dozen", "un_dozen"], ["litre", "un_litre"]];
+const UNIT_TO_KG = { kg: 1, quintal: 100, ton: 1000, tonne: 1000, litre: 1 };
 
 const API_BASE = process.env.NEXT_PUBLIC_API_BASE || "http://127.0.0.1:8000/api";
 
@@ -59,6 +60,7 @@ export default function Sell() {
   const [err, setErr] = useState(null);
   const [msg, setMsg] = useState(null);
   const [busy, setBusy] = useState(false);
+  const [mandiRef, setMandiRef] = useState(null);
 
   const GRADES = [
     ["A", "sl_grade_a"],
@@ -105,9 +107,17 @@ export default function Sell() {
     if (!form.commodity_id || form.commodity_id === "__other") { setGrades([]); setVarieties([]); return; }
     api(`/catalog/commodities/${form.commodity_id}/grades`).then(setGrades).catch(() => {});
     api(`/catalog/commodities/${form.commodity_id}/varieties`).then(setVarieties).catch(() => {});
+    // Today's mandi modal for this product, to anchor the seller's price.
+    const c = commodities.find((x) => String(x.id) === String(form.commodity_id));
+    if (c?.name) {
+      api(`/market-prices/reference?commodity=${encodeURIComponent(c.name)}`)
+        .then(setMandiRef).catch(() => setMandiRef(null));
+    } else {
+      setMandiRef(null);
+    }
     // Reset dependent picks when the product changes.
     setForm((f) => ({ ...f, grade_spec_id: "", variety_id: "" }));
-  }, [form.commodity_id]);
+  }, [form.commodity_id, commodities]);
 
   // Client-side checks that mirror the server rules, with friendly messages so a
   // farmer fixes the field before the request round-trips.
@@ -286,6 +296,23 @@ export default function Sell() {
           <div style={{ flex: 1 }}>
             <label>{t("asking_price")} (₹/{form.unit})</label>
             <input value={form.asking_price} onChange={(e) => set("asking_price", e.target.value)} inputMode="decimal" />
+            {mandiRef?.available && (() => {
+              const modal = Number(mandiRef.modal_per_kg);
+              const factor = UNIT_TO_KG[(form.unit || "kg").toLowerCase()] || 1;
+              const perKg = Number(form.asking_price) > 0 ? Number(form.asking_price) / factor : null;
+              const delta = perKg && modal ? Math.round((perKg / modal - 1) * 1000) / 10 : null;
+              const over = delta != null && delta > 0;
+              return (
+                <div className="muted" style={{ fontSize: 13, marginTop: 4 }}>
+                  {t("sl_mandi_modal")}: ₹{modal}/kg <span style={{ opacity: 0.7 }}>({t("sl_mandi_national")}, {mandiRef.as_of})</span>
+                  {delta != null && (
+                    <> · <b style={{ color: over ? "var(--amber-600)" : "var(--green-600, #2e7d32)" }}>
+                      {over ? "+" : ""}{delta}% {over ? t("sl_mandi_above") : t("sl_mandi_below")}
+                    </b></>
+                  )}
+                </div>
+              );
+            })()}
           </div>
         </div>
         <div className="row">

@@ -48,6 +48,16 @@ function ProductCard({ p, lang, t }) {
             ₹{p.price_min}{p.price_max !== p.price_min ? `–${p.price_max}` : ""}
             <small> {t("per_kg")}</small>
           </div>
+          {p.mandi?.modal_per_kg != null && (
+            <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
+              {t("mandi_label")} ₹{p.mandi.modal_per_kg}/kg
+              {p.mandi.delta_pct != null && (
+                <b style={{ marginLeft: 6, color: p.mandi.delta_pct > 0 ? "var(--amber-600)" : "var(--green-600, #2e7d32)" }}>
+                  {p.mandi.delta_pct > 0 ? "+" : ""}{p.mandi.delta_pct}% {t("mandi_vs")}
+                </b>
+              )}
+            </div>
+          )}
           <div className="between" style={{ marginTop: 6 }}>
             <span className="muted" style={{ fontSize: 14 }}>
               {p.offering_count} {t("word_farmers")} · {p.place_count} {t("word_places")}
@@ -63,7 +73,7 @@ function ProductCard({ p, lang, t }) {
 }
 
 // A compact "just listed" card for the fresh strip.
-function FreshCard({ f, lang }) {
+function FreshCard({ f, lang, t }) {
   const name = lang === "te" && f.commodity_te ? f.commodity_te : localizeName(f.commodity, lang);
   return (
     <Link href={`/product/${f.commodity_id}`} className="card fresh-card" style={{ color: "inherit" }}>
@@ -73,6 +83,13 @@ function FreshCard({ f, lang }) {
         {f.agent_verified && <span className="badge">✓</span>}
       </div>
       <div className="price" style={{ fontSize: 18, margin: "4px 0" }}>₹{f.price}<small> /kg</small></div>
+      {f.mandi?.delta_pct != null && (
+        <div className="muted" style={{ fontSize: 11, marginBottom: 2 }}>
+          <b style={{ color: f.mandi.delta_pct > 0 ? "var(--amber-600)" : "var(--green-600, #2e7d32)" }}>
+            {f.mandi.delta_pct > 0 ? "+" : ""}{f.mandi.delta_pct}% {t("mandi_vs")}
+          </b>
+        </div>
+      )}
       <div className="between">
         <span className="muted" style={{ fontSize: 12 }}>
           {[f.place, f.seller].filter(Boolean).join(" · ")}
@@ -368,7 +385,7 @@ export default function Marketplace() {
             <section className="disc-section">
               <div className="section-head"><h2>🌱 {t("just_listed")}</h2></div>
               <div className="fresh-strip">
-                {disc.fresh.map((f) => <FreshCard key={f.listing_id} f={f} lang={lang} />)}
+                {disc.fresh.map((f) => <FreshCard key={f.listing_id} f={f} lang={lang} t={t} />)}
               </div>
             </section>
           )}

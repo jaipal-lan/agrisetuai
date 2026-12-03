@@ -166,6 +166,16 @@ export default function ProductOfferings() {
               )}
               {o.specifications && <div className="muted" style={{ fontSize: 12, marginTop: 6 }}>{o.specifications}</div>}
               <div className="price" style={{ marginTop: 8 }}>₹{o.asking_price}<small> /{o.unit || "kg"}</small></div>
+              {o.mandi?.modal_per_kg != null && (
+                <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
+                  {t("mandi_label")} ₹{o.mandi.modal_per_kg}/kg
+                  {o.mandi.delta_pct != null && (
+                    <b style={{ marginLeft: 6, color: o.mandi.delta_pct > 0 ? "var(--amber-600)" : "var(--green-600, #2e7d32)" }}>
+                      {o.mandi.delta_pct > 0 ? "+" : ""}{o.mandi.delta_pct}% {t("mandi_vs")}
+                    </b>
+                  )}
+                </div>
+              )}
               {o.out_of_stock ? (
                 <div className="badge grey" style={{ marginTop: 10 }}>{t("out_of_stock")}</div>
               ) : (

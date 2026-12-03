@@ -16,6 +16,7 @@ from app.models.location import District, Mandal
 from app.models.marketplace import Listing, ListingMedia
 from app.models.review import Review
 from app.models.user import FarmerProfile, User
+from app.services import mandi
 
 router = APIRouter(prefix="/listings", tags=["listings"])
 
@@ -194,6 +195,13 @@ def _serialize(listing: Listing, seller: User | None = None, db: Session | None 
         data["commodity_te"] = commodity.name_te if commodity else None
         # Per-listing unit wins (farmer's choice); fall back to the commodity default.
         data["unit"] = listing.unit or (commodity.unit if commodity else "kg")
+        # Mandi-price anchor: today's government modal for this commodity + how this
+        # listing's price compares. Cache-fed in bulk views (no per-listing query).
+        ref = (mandi.reference_from_index(cache.get("mandi") or {}, data["commodity"])
+               if cache is not None else mandi.reference(db, data["commodity"]))
+        anc = mandi.anchor(ref, listing.asking_price, data["unit"])
+        if anc:
+            data["mandi"] = anc
         data["variety"] = variety.name if variety else None
         data["grade"] = None if grade is None else {
             "code": grade.code, "label": grade.label, "attributes": grade.attributes,
@@ -239,6 +247,7 @@ def _serialize_many(db: Session, listings: list[Listing]) -> list[dict]:
         "user": sellers,
         "rating": _ratings_by_seller(db, seller_ids),
         "village": {},
+        "mandi": mandi.build_index(db),
     }
     if seller_ids:
         for fp in db.scalars(select(FarmerProfile).where(FarmerProfile.user_id.in_(seller_ids))):
@@ -332,7 +341,7 @@ def my_listings(user: User = Depends(_seller), db: Session = Depends(get_db)):
 
 
 # --- Product view: the same product offered by multiple farmers/places --------
-def _product_card(c: Commodity, rows: list[Listing], db: Session) -> dict:
+def _product_card(c: Commodity, rows: list[Listing], db: Session, mandi_index: dict | None = None) -> dict:
     """Aggregate one commodity's open listings into a product-grid card:
     how many farmers/places offer it, the price range and a representative photo.
     `rows` is that commodity's OPEN listings (live and sold-out alike)."""
@@ -370,6 +379,10 @@ def _product_card(c: Commodity, rows: list[Listing], db: Session) -> dict:
         "any_verified": any(l.agent_verified for l in live),
         "seller_rating": seller_rating,
         "seller_rating_count": seller_rating_count,
+        "mandi": mandi.anchor(
+            mandi.reference_from_index(mandi_index, c.name) if mandi_index is not None
+            else mandi.reference(db, c.name),
+            min(prices) if prices else None, c.unit or "kg"),
     }
 
 
@@ -392,12 +405,13 @@ def products(category: str | None = None, q: str | None = None,
     if q:
         like = f"%{q.strip()}%"
         stmt = stmt.where((Commodity.name.ilike(like)) | (Commodity.name_te.ilike(like)))
+    mandi_index = mandi.build_index(db)
     out = []
     for c in db.scalars(stmt.order_by(Commodity.category, Commodity.name)):
         rows = list(db.scalars(
             select(Listing).where(Listing.commodity_id == c.id, Listing.status == ListingStatus.OPEN)
         ))
-        out.append(_product_card(c, rows, db))
+        out.append(_product_card(c, rows, db, mandi_index))
 
     if min_rating is not None:
         out = [p for p in out if (p["seller_rating"] or 0) >= min_rating]
@@ -446,6 +460,8 @@ def _fresh_row(l: Listing, db: Session) -> dict:
         "seller_rating_count": seller_rating_count,
         "image": img,
         "listed_at": l.created_at.isoformat() if l.created_at else None,
+        "mandi": mandi.anchor(mandi.reference(db, c.name) if c else None,
+                              l.asking_price, (c.unit if c else "kg") or "kg"),
     }
 
 

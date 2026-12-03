@@ -123,6 +123,26 @@ def priced_commodities(background: BackgroundTasks, db: Session = Depends(get_db
     return out
 
 
+@router.get("/market-prices/reference")
+def price_reference(commodity: str, db: Session = Depends(get_db)):
+    """Today's national mandi modal (Rupees/kg) for one commodity — the anchor the
+    sell form shows beside the seller's price. Reference only."""
+    from app.services import mandi
+
+    ref = mandi.reference(db, commodity)
+    if not ref:
+        return {"commodity": commodity, "available": False}
+    return {
+        "commodity": ref["commodity"],
+        "available": True,
+        "modal_per_kg": ref["per_kg"],
+        "market_count": ref["market_count"],
+        "as_of": ref["as_of"],
+        "source_name": ref["source_name"],
+        "disclaimer": _DISCLAIMER,
+    }
+
+
 @router.get("/market-prices/all-india")
 def all_india(commodity: str, db: Session = Depends(get_db)):
     """One commodity's government price across every reporting market in India,
