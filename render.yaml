@@ -47,3 +47,21 @@ services:
                                 # secret CRON_TOKEN, so the free pinger can refresh
                                 # prices + keep the free instance awake (see
                                 # .github/workflows/cron.yml and MARKET_PRICES_SETUP.md)
+      # Crop-image triage via a Claude multimodal model (ROADMAP Phase E). Triage
+      # fails open to the heuristic-only checks if the key is unset or the call
+      # errors, so leaving this wired is safe — it only produces likelihoods once
+      # VISION_API_KEY is set in the dashboard.
+      - key: VISION_PROVIDER
+        value: claude
+      - key: VISION_MODEL
+        value: claude-haiku-5-5
+      - key: VISION_API_KEY
+        sync: false             # your Anthropic API key (secret) — set in the dashboard
+      # Real road-distance routing via self-hosted OSRM. Quotes fall back to the
+      # haversine estimate if OSRM_BASE_URL is unset or the server is unreachable,
+      # so pricing never blocks on the routing engine.
+      - key: DISTANCE_PROVIDER
+        value: osrm
+      - key: OSRM_BASE_URL
+        sync: false             # your OSRM server, e.g. https://osrm.internal:5000
+                                # (set in the dashboard; self-hosted for prod)
