@@ -194,6 +194,35 @@ def run():
     check("crop triage is owner/staff-only",
           client.get("/api/media/triage", headers=hdr(farmer),
                      params={"object_key": okey}).status_code == 403)
+    # Vision model path (gated on vision_provider=claude): stub the provider call so
+    # no real API is hit, and confirm triage maps likelihoods when configured + fails open.
+    from app.core.config import settings as _settings
+    from app.services import crop_triage as _ct
+    _ov = (_settings.vision_provider, _settings.vision_api_key, _ct._vision_likelihoods)
+    _settings.vision_provider, _settings.vision_api_key = "claude", "test-key"
+    _ct._vision_likelihoods = lambda media: {
+        "signals": [{"label": "leaf spotting", "probability": 0.6, "uncertainty": 0.4}],
+        "note": "Indicative; confirm with an agronomist."}
+    try:
+        tri_v = client.get("/api/media/triage", headers=hdr(bz_tok), params={"object_key": okey}).json()
+        check("crop triage reports the vision model configured", tri_v.get("configured") is True)
+        check("crop triage maps vision likelihoods + note",
+              isinstance(tri_v.get("likelihoods"), list)
+              and tri_v["likelihoods"][0]["label"] == "leaf spotting"
+              and 0 <= tri_v["likelihoods"][0]["probability"] <= 1 and bool(tri_v.get("vision_note")))
+        _ct._vision_likelihoods = lambda media: None  # provider error / unparseable reply
+        tri_f = client.get("/api/media/triage", headers=hdr(bz_tok), params={"object_key": okey}).json()
+        check("crop triage fails open when the vision model errors",
+              tri_f.get("configured") is True and tri_f.get("likelihoods") is None)
+    finally:
+        _settings.vision_provider, _settings.vision_api_key, _ct._vision_likelihoods = _ov
+    parsed = _ct._parse_vision_json(
+        'noise ```json {"likelihoods":[{"label":"wet grain","probability":1.5,'
+        '"uncertainty":-0.2}],"note":"check moisture"} ``` tail')
+    check("vision JSON parser extracts + clamps out-of-range values",
+          parsed["signals"][0]["label"] == "wet grain"
+          and parsed["signals"][0]["probability"] == 1.0
+          and parsed["signals"][0]["uncertainty"] == 0.0 and parsed["note"] == "check moisture")
     # Password reset via OTP.
     rcode = client.post("/api/auth/otp/request", json={"phone": ph}).json()["dev_code"]
     rtok = client.post("/api/auth/otp/verify-phone", json={"phone": ph, "code": rcode}).json()["phone_token"]

@@ -108,11 +108,16 @@ Ordered by dependency and PRD risk-gating.
       carrier load). Mandal/role dashboards + charts shipped; agent performance in admin.
 
 ### Phase E — AI advisory (controlled, parallel)
-- [~] Crop triage returning **likelihoods with uncertainty**, not diagnosis.
-      Image triage seam shipped (`app/services/crop_triage.py`, `GET /media/triage`):
-      dependency-free exact-duplicate detection (reused-photo signal) runs now; the
-      vision model (disease/quality likelihoods) is gated on `vision_provider` +
-      `vision_api_key`, to wire when adopting a vision API.
+- [x] Crop triage returning **likelihoods with uncertainty**, not diagnosis.
+      `app/services/crop_triage.py` + `GET /media/triage`: dependency-free
+      exact-duplicate detection (reused-photo signal) runs always; a **Claude
+      multimodal vision model** maps the photo to conservative likelihoods +
+      uncertainty + a caution note, gated on `vision_provider="claude"` +
+      `vision_api_key` (model `vision_model`, default `claude-haiku-5-5`). The
+      prompt is constrained to indicative signals only — never a definitive
+      diagnosis, never pesticide/dose advice — and the call fails open (no
+      likelihoods on any error, triage never breaks). Enable by setting the two
+      env vars in config; no UI yet (endpoint ready for a sell-flow surface).
 - [x] Reviewed knowledge base (crop/region/season/source-date) + agronomist
       escalation. **No model-invented pesticide doses** — label-sourced only.
 - [x] Weather/calendar, market prices, scheme cards (with source + last-checked).
