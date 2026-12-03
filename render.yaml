@@ -57,11 +57,11 @@ services:
         value: claude-haiku-5-5
       - key: VISION_API_KEY
         sync: false             # your Anthropic API key (secret) — set in the dashboard
-      # Real road-distance routing via self-hosted OSRM. Quotes fall back to the
-      # haversine estimate if OSRM_BASE_URL is unset or the server is unreachable,
-      # so pricing never blocks on the routing engine.
+      # Real road-distance routing via the Google Distance Matrix API. Quotes fall
+      # back to the haversine estimate if GOOGLE_MAPS_API_KEY is unset or the call
+      # errors, so pricing never blocks on the routing engine.
       - key: DISTANCE_PROVIDER
-        value: osrm
-      - key: OSRM_BASE_URL
-        sync: false             # your OSRM server, e.g. https://osrm.internal:5000
-                                # (set in the dashboard; self-hosted for prod)
+        value: google
+      - key: GOOGLE_MAPS_API_KEY
+        sync: false             # your Google Maps key with Distance Matrix API
+                                # enabled (secret) — set in the dashboard
