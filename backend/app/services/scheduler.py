@@ -326,6 +326,21 @@ def expire_stale_offers(db: Session) -> int:
     return n
 
 
+def reconcile_payments(db: Session) -> int:
+    """Reconcile payments & payouts against the ledger and refresh the exception
+    queue. Read-only over money. Returns the number of OPEN exceptions after the
+    run. Never raises (a reconciliation hiccup must not break the job run)."""
+    from app.services import reconcile
+
+    try:
+        summary = reconcile.run(db)
+        return summary["exceptions"]["open"]
+    except Exception:
+        db.rollback()
+        log.exception("payment reconciliation failed")
+        return 0
+
+
 def run_scheduled_jobs(db: Session, *, force_prices: bool = False) -> dict:
     """Run every scheduled job once and return a report."""
     from app.models.common import utcnow
@@ -338,11 +353,13 @@ def run_scheduled_jobs(db: Session, *, force_prices: bool = False) -> dict:
     expired_listings = expire_stale_listings(db)
     expired_rfqs = expire_stale_rfqs(db)
     expired_offers = expire_stale_offers(db)
+    recon_open = reconcile_payments(db)
     return {"ran_at": utcnow().isoformat(), "digests_sent": digests,
             "prices_refreshed": prices, "meeting_reminders": meeting_reminders,
             "rfq_escalations": rfq_escalations, "auto_accepted_orders": auto_accepts,
             "expired_unpaid_orders": expired_orders, "expired_listings": expired_listings,
-            "expired_rfqs": expired_rfqs, "expired_offers": expired_offers}
+            "expired_rfqs": expired_rfqs, "expired_offers": expired_offers,
+            "reconciliation_open_exceptions": recon_open}
 
 
 async def _loop(interval: int) -> None:

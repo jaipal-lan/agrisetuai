@@ -150,3 +150,38 @@ class Refund(Base, TimestampMixin):
     actor_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
     idempotency_key: Mapped[str] = mapped_column(String(64), unique=True, index=True)
     status: Mapped[str] = mapped_column(String(16), default="posted")
+
+
+class ReconException(Base, TimestampMixin):
+    """A money record that did not reconcile against the double-entry ledger.
+
+    Written by `services/reconcile.py` for staff review. Reconciliation is
+    read-only over money (it moves no funds), so it is safe to run against the
+    current mock provider and is exactly the safety net to have in place before a
+    real payment provider is switched on.
+
+    `dedupe_key` is stable per underlying issue, so re-running reconciliation
+    updates the same row instead of piling up duplicates. `created_at` is when the
+    issue was first seen and `updated_at` when a run last saw it. An open issue
+    that is no longer found is auto-marked `cleared`; a `resolved` issue that
+    recurs is reopened.
+    """
+
+    __tablename__ = "recon_exceptions"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    dedupe_key: Mapped[str] = mapped_column(String(120), unique=True, index=True)
+    kind: Mapped[str] = mapped_column(String(40), index=True)
+    # unbalanced_txn | payment_no_ledger | payment_amount_mismatch |
+    # order_paid_no_payment | orphan_payment | payout_no_ledger |
+    # orphan_payout | negative_clearing
+    severity: Mapped[str] = mapped_column(String(12), default="warning")  # critical|warning
+    order_id: Mapped[int | None] = mapped_column(ForeignKey("orders.id"), index=True)
+    reference: Mapped[str | None] = mapped_column(String(120))  # txn_group / provider_ref / account
+    detail: Mapped[str] = mapped_column(Text)
+    amount: Mapped[float | None] = mapped_column(Numeric(14, 2))
+    status: Mapped[str] = mapped_column(String(12), default="open", index=True)  # open|resolved|cleared
+    run_id: Mapped[str | None] = mapped_column(String(24))
+    resolved_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    resolution_note: Mapped[str | None] = mapped_column(Text)

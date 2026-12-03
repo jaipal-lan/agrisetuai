@@ -9,6 +9,7 @@ from app.models.finance import (
     LedgerEntry,
     Payment,
     Payout,
+    ReconException,
     Refund,
     WithdrawalRequest,
 )
@@ -68,6 +69,7 @@ __all__ = [
     "LedgerEntry",
     "Payment",
     "Payout",
+    "ReconException",
     "Refund",
     "WithdrawalRequest",
     "District",
