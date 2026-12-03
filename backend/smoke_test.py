@@ -1190,6 +1190,42 @@ def run():
     check("report breaks down by commodity", len(rep["by_commodity"]) >= 1)
     check("report breaks down by state", len(rep["by_state"]) >= 1)
 
+    print("\n== Dashboard trend charts (admin GMV series + role-tailored trend) ==")
+    # Admin GMV series: one zero-filled point per day, staff-only, days bounded 7..180.
+    gs = client.get("/api/admin/gmv-series", headers=hdr(superadmin)).json()
+    check("gmv-series defaults to 30 zero-filled daily points",
+          gs["days"] == 30 and len(gs["series"]) == 30
+          and all({"date", "gmv", "orders"} <= set(p) for p in gs["series"]))
+    check("gmv-series captures the paid trades in the window",
+          sum(p["orders"] for p in gs["series"]) > 0
+          and sum(float(p["gmv"]) for p in gs["series"]) > 0)
+    gs14 = client.get("/api/admin/gmv-series?days=14", headers=hdr(superadmin)).json()
+    check("gmv-series honours the days param", gs14["days"] == 14 and len(gs14["series"]) == 14)
+    check("gmv-series rejects out-of-range days",
+          client.get("/api/admin/gmv-series?days=5", headers=hdr(superadmin)).status_code == 422
+          and client.get("/api/admin/gmv-series?days=500", headers=hdr(superadmin)).status_code == 422)
+    check("gmv-series is staff-only",
+          client.get("/api/admin/gmv-series", headers=hdr(farmer)).status_code in (401, 403))
+
+    # Role-tailored dashboard trend: each role gets its own metric + zero-filled series.
+    def _trend(tok):
+        return client.get("/api/dashboard/trend", headers=hdr(tok)).json()
+    ft = _trend(farmer)
+    check("farmer trend reports sales with a non-empty series",
+          ft["metric"] == "sales" and ft["unit"] == "₹"
+          and len(ft["series"]) == 30 and sum(p["value"] for p in ft["series"]) > 0)
+    check("buyer trend reports spend", _trend(buyer)["metric"] == "spend")
+    agt = _trend(agent)
+    check("field-agent trend reports orders handled",
+          agt["metric"] == "handled" and agt["unit"] == "")
+    check("staff trend reports platform GMV", _trend(superadmin)["metric"] == "gmv")
+    tt = _trend(transport)
+    check("transport has no single-measure trend", tt["metric"] is None and tt["series"] is None)
+    clamp_lo = client.get("/api/dashboard/trend?days=1", headers=hdr(superadmin)).json()
+    clamp_hi = client.get("/api/dashboard/trend?days=999", headers=hdr(superadmin)).json()
+    check("dashboard trend clamps days to 7..180",
+          len(clamp_lo["series"]) == 7 and len(clamp_hi["series"]) == 180)
+
     print("\n== Market prices (today's govt prices, all-India, product-wise) ==")
     mp = client.get("/api/market-prices").json()
     check("market prices seeded", len(mp) > 0 and "disclaimer" in mp[0] and "state" in mp[0])
