@@ -1303,6 +1303,12 @@ def run():
     filtered = client.get("/api/market-prices", params={"commodity": "Paddy", "state": "Punjab"}).json()
     check("prices filter by commodity + state",
           len(filtered) >= 1 and all(p["state"] == "Punjab" and p["commodity"] == "Paddy" for p in filtered))
+    # Mandi-price anchor (sell form): national modal per kg for a commodity.
+    ref = client.get("/api/market-prices/reference", params={"commodity": "Paddy"}).json()
+    check("mandi reference gives a per-kg modal for the sell form",
+          ref["available"] is True and float(ref["modal_per_kg"]) == 22.5 and ref["market_count"] == 5)
+    check("mandi reference is graceful for an unpriced commodity",
+          client.get("/api/market-prices/reference", params={"commodity": "Nonesuch"}).json()["available"] is False)
 
     print("\n== Market price feed (data.gov.in / AGMARKNET) ==")
     # Unconfigured by default: the admin refresh reports "not configured" cleanly.
@@ -1686,6 +1692,13 @@ def run():
     desc = client.get("/api/listings/products", params={"sort": "price_desc"}).json()
     priced_d = [p["price_max"] for p in desc if p["price_max"] is not None]
     check("price_desc sorted descending", priced_d == sorted(priced_d, reverse=True))
+    # Mandi anchor on buyer product cards: a priced commodity shows the mandi modal
+    # per kg and how the listing price compares.
+    paddy_card = next((p for p in allp if p["commodity"].lower() == "paddy"), None)
+    check("product card carries a mandi anchor",
+          paddy_card is not None and paddy_card.get("mandi") is not None
+          and float(paddy_card["mandi"]["modal_per_kg"]) == 22.5
+          and "delta_pct" in paddy_card["mandi"] and paddy_card["mandi"]["basis"] == "national")
 
     print("\n== Buyer home / discovery ==")
     disc = client.get("/api/listings/discovery").json()
