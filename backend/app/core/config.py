@@ -74,8 +74,11 @@ class Settings(BaseSettings):
     # gated behind vision_provider + vision_api_key — until then, triage runs the
     # dependency-free checks only (exact-duplicate detection via stored checksums).
     # Likelihoods are always framed as indicative, never a diagnosis.
-    vision_provider: str = ""        # e.g. "google_vision" (future); "" = heuristic-only
-    vision_api_key: str = ""
+    vision_provider: str = ""        # "claude" to enable multimodal-LLM triage; "" = heuristic-only
+    vision_api_key: str = ""         # Anthropic API key when vision_provider="claude"
+    vision_model: str = "claude-haiku-5-5"   # vision-capable; bump to a larger model if needed
+    vision_base_url: str = "https://api.anthropic.com"
+    vision_timeout_seconds: float = 20.0
 
     # Fraud / risk rules (staff /admin/risk-flags). Rule-based, tunable, no ML.
     fraud_highvalue_inr: float = 200000.0   # unverified seller open-stock value that flags
