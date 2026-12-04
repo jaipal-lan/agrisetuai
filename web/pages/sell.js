@@ -107,17 +107,21 @@ export default function Sell() {
     if (!form.commodity_id || form.commodity_id === "__other") { setGrades([]); setVarieties([]); return; }
     api(`/catalog/commodities/${form.commodity_id}/grades`).then(setGrades).catch(() => {});
     api(`/catalog/commodities/${form.commodity_id}/varieties`).then(setVarieties).catch(() => {});
-    // Today's mandi modal for this product, to anchor the seller's price.
-    const c = commodities.find((x) => String(x.id) === String(form.commodity_id));
-    if (c?.name) {
-      api(`/market-prices/reference?commodity=${encodeURIComponent(c.name)}`)
-        .then(setMandiRef).catch(() => setMandiRef(null));
-    } else {
-      setMandiRef(null);
-    }
     // Reset dependent picks when the product changes.
     setForm((f) => ({ ...f, grade_spec_id: "", variety_id: "" }));
   }, [form.commodity_id, commodities]);
+
+  // Today's mandi modal to anchor the seller's price. State-preferred: pass the
+  // chosen mandal so the modal is that state's median when available. Separate
+  // from the effect above so changing the mandal doesn't reset grade/variety.
+  useEffect(() => {
+    if (!form.commodity_id || form.commodity_id === "__other") { setMandiRef(null); return; }
+    const c = commodities.find((x) => String(x.id) === String(form.commodity_id));
+    if (!c?.name) { setMandiRef(null); return; }
+    const q = new URLSearchParams({ commodity: c.name });
+    if (form.mandal_id) q.set("mandal_id", String(form.mandal_id));
+    api(`/market-prices/reference?${q.toString()}`).then(setMandiRef).catch(() => setMandiRef(null));
+  }, [form.commodity_id, form.mandal_id, commodities]);
 
   // Client-side checks that mirror the server rules, with friendly messages so a
   // farmer fixes the field before the request round-trips.
@@ -304,7 +308,7 @@ export default function Sell() {
               const over = delta != null && delta > 0;
               return (
                 <div className="muted" style={{ fontSize: 13, marginTop: 4 }}>
-                  {t("sl_mandi_modal")}: ₹{modal}/kg <span style={{ opacity: 0.7 }}>({t("sl_mandi_national")}, {mandiRef.as_of})</span>
+                  {t("sl_mandi_modal")}: ₹{modal}/kg <span style={{ opacity: 0.7 }}>({mandiRef.basis === "state" && mandiRef.scope_state ? mandiRef.scope_state : t("sl_mandi_national")}, {mandiRef.as_of})</span>
                   {delta != null && (
                     <> · <b style={{ color: over ? "var(--amber-600)" : "var(--green-600, #2e7d32)" }}>
                       {over ? "+" : ""}{delta}% {over ? t("sl_mandi_above") : t("sl_mandi_below")}

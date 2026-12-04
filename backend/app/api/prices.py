@@ -124,12 +124,16 @@ def priced_commodities(background: BackgroundTasks, db: Session = Depends(get_db
 
 
 @router.get("/market-prices/reference")
-def price_reference(commodity: str, db: Session = Depends(get_db)):
-    """Today's national mandi modal (Rupees/kg) for one commodity — the anchor the
-    sell form shows beside the seller's price. Reference only."""
+def price_reference(commodity: str, state: str | None = None, mandal_id: int | None = None,
+                    db: Session = Depends(get_db)):
+    """Today's mandi modal (Rupees/kg) for one commodity — the anchor the sell form
+    shows beside the seller's price. State-preferred: pass the seller's `mandal_id`
+    (resolved to its state) or `state` directly, and the modal is that state's
+    median when available, else the national median. Reference only."""
     from app.services import mandi
 
-    ref = mandi.reference(db, commodity)
+    scope = state or mandi.state_for_mandal(db, mandal_id)
+    ref = mandi.reference(db, commodity, scope)
     if not ref:
         return {"commodity": commodity, "available": False}
     return {
@@ -139,6 +143,8 @@ def price_reference(commodity: str, db: Session = Depends(get_db)):
         "market_count": ref["market_count"],
         "as_of": ref["as_of"],
         "source_name": ref["source_name"],
+        "basis": ref["basis"],            # "state" | "national"
+        "scope_state": ref["scope_state"],  # state name when basis == "state"
         "disclaimer": _DISCLAIMER,
     }
 
