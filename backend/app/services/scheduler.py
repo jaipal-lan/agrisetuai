@@ -326,6 +326,19 @@ def expire_stale_offers(db: Session) -> int:
     return n
 
 
+def run_recurring_orders(db: Session) -> int:
+    """Fire buyers' standing orders that are due (re-open their negotiations) and
+    advance each schedule. Returns the number fired. Never raises."""
+    from app.services import recurring
+
+    try:
+        return recurring.run_due(db)
+    except Exception:
+        db.rollback()
+        log.exception("recurring order run failed")
+        return 0
+
+
 def reconcile_payments(db: Session) -> int:
     """Reconcile payments & payouts against the ledger and refresh the exception
     queue. Read-only over money. Returns the number of OPEN exceptions after the
@@ -353,12 +366,14 @@ def run_scheduled_jobs(db: Session, *, force_prices: bool = False) -> dict:
     expired_listings = expire_stale_listings(db)
     expired_rfqs = expire_stale_rfqs(db)
     expired_offers = expire_stale_offers(db)
+    recurring_fired = run_recurring_orders(db)
     recon_open = reconcile_payments(db)
     return {"ran_at": utcnow().isoformat(), "digests_sent": digests,
             "prices_refreshed": prices, "meeting_reminders": meeting_reminders,
             "rfq_escalations": rfq_escalations, "auto_accepted_orders": auto_accepts,
             "expired_unpaid_orders": expired_orders, "expired_listings": expired_listings,
             "expired_rfqs": expired_rfqs, "expired_offers": expired_offers,
+            "recurring_orders_fired": recurring_fired,
             "reconciliation_open_exceptions": recon_open}
 
 

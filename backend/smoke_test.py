@@ -2661,6 +2661,60 @@ def run():
     acctF = client.get("/api/admin/ledger/accounts", headers=hdr(superadmin)).json()
     check("ledger balanced after staff settles the overdue credit", acctF["balanced"] is True)
 
+    print("\n== Recurring (standing) orders: set, schedule, pause, resume, cancel ==")
+    # Standing order off the first settled order (buyer owns it; its paddy listing
+    # is still open with stock, so a fired reorder creates an offer).
+    rset = client.post(f"/api/orders/{order_id}/recurring", headers=hdr(buyer),
+                       json={"interval_days": 7})
+    check("buyer sets a standing order (active, next run scheduled)",
+          rset.status_code == 200 and rset.json()["status"] == "active"
+          and rset.json()["interval_days"] == 7 and rset.json()["next_run_at"])
+    rid = rset.json()["id"]
+    check("an invalid repeat interval is rejected",
+          client.post(f"/api/orders/{order_id}/recurring", headers=hdr(buyer),
+                      json={"interval_days": 10}).status_code == 400)
+    check("setting it again upserts (no duplicate standing order)",
+          client.post(f"/api/orders/{order_id}/recurring", headers=hdr(buyer),
+                      json={"interval_days": 14}).json()["id"] == rid)
+    check("standing order appears in the buyer's list",
+          any(r["id"] == rid for r in client.get("/api/orders/recurring", headers=hdr(buyer)).json()))
+
+    # Force it due and run the scheduler: it fires, creates an offer, advances.
+    from datetime import timedelta as _td2
+    from app.models.order import RecurringOrder as _RO
+    _s = SessionLocal()
+    _ro = _s.get(_RO, rid)
+    _ro.next_run_at = utcnow() - _td2(minutes=1)
+    _s.commit()
+    _s.close()
+    sr_r = client.post("/api/admin/scheduler/run", headers=hdr(superadmin)).json()
+    check("scheduler fires a due standing order", sr_r.get("recurring_orders_fired", 0) >= 1)
+    after = next(r for r in client.get("/api/orders/recurring", headers=hdr(buyer)).json() if r["id"] == rid)
+    check("a fired standing order advances its schedule + records a result",
+          after["last_run_at"] and after["last_result"] and "offer" in after["last_result"]
+          and after["next_run_at"] > utcnow().isoformat())
+
+    # Pause: a paused standing order does not fire even when due.
+    client.post(f"/api/orders/recurring/{rid}", headers=hdr(buyer), json={"status": "paused"})
+    _s = SessionLocal()
+    _ro = _s.get(_RO, rid)
+    _ro.next_run_at = utcnow() - _td2(minutes=1)
+    _s.commit()
+    _s.close()
+    sr_p = client.post("/api/admin/scheduler/run", headers=hdr(superadmin)).json()
+    paused = next(r for r in client.get("/api/orders/recurring", headers=hdr(buyer)).json() if r["id"] == rid)
+    check("a paused standing order does not fire", paused["status"] == "paused"
+          and paused["next_run_at"] < utcnow().isoformat())  # untouched (still in the past)
+    check("resume rolls a past next-run forward (no immediate burst)",
+          client.post(f"/api/orders/recurring/{rid}", headers=hdr(buyer),
+                      json={"status": "active"}).json()["next_run_at"] > utcnow().isoformat())
+    check("another buyer cannot touch this standing order",
+          client.post(f"/api/orders/recurring/{rid}", headers=hdr(farmer),
+                      json={"status": "cancelled"}).status_code == 404)
+    check("buyer cancels the standing order",
+          client.post(f"/api/orders/recurring/{rid}", headers=hdr(buyer),
+                      json={"status": "cancelled"}).json()["status"] == "cancelled")
+
     print(f"\n==== {_checks['pass']} passed, {_checks['fail']} failed ====")
     return _checks["fail"] == 0
 

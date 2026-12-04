@@ -12,7 +12,7 @@ from app.core.money import D, money
 from app.core.rbac import Role
 from app.models.common import InspectionOutcome, LedgerDirection
 from app.models.common import OrderStatus as S
-from app.models.common import utcnow
+from app.models.common import ensure_aware, utcnow
 from app.models.finance import Payment, Payout
 from app.models.marketplace import Listing
 from app.models.order import (
@@ -221,6 +221,45 @@ def credit_summary(user=Depends(get_current_user), db: Session = Depends(get_db)
     return credit.summary(db, user.id)
 
 
+@router.get("/recurring")
+def list_recurring(user=Depends(get_current_user), db: Session = Depends(get_db)):
+    """The signed-in buyer's standing orders. Declared before ``/{order_id}`` so
+    the literal path isn't captured as an id."""
+    from app.models.order import RecurringOrder
+    from app.services import recurring
+
+    rows = db.scalars(select(RecurringOrder).where(
+        RecurringOrder.buyer_id == user.id).order_by(RecurringOrder.id.desc()))
+    return [recurring.to_json(db, ro) for ro in rows]
+
+
+class RecurringStatus(BaseModel):
+    status: str  # active | paused | cancelled
+
+
+@router.post("/recurring/{rid}")
+def update_recurring(rid: int, body: RecurringStatus, user=Depends(get_current_user),
+                     db: Session = Depends(get_db)):
+    """Pause, resume or cancel a standing order (the owning buyer only)."""
+    from app.models.order import RecurringOrder
+    from app.services import recurring
+
+    ro = db.get(RecurringOrder, rid)
+    if ro is None or ro.buyer_id != user.id:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Standing order not found")
+    if body.status not in ("active", "paused", "cancelled"):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "status must be active, paused or cancelled")
+    ro.status = body.status
+    # Resuming: if the next run is in the past, roll it forward so it doesn't
+    # fire a burst immediately on the next scheduler tick.
+    if body.status == "active":
+        now = utcnow()
+        if ro.next_run_at is None or ensure_aware(ro.next_run_at) < now:
+            ro.next_run_at = recurring.next_run(ro.interval_days, now)
+    db.commit()
+    return recurring.to_json(db, ro)
+
+
 @router.get("/{order_id}")
 def get_order(order_id: int, user=Depends(get_current_user), db: Session = Depends(get_db)):
     from app.models.finance import Invoice
@@ -234,55 +273,61 @@ def get_order(order_id: int, user=Depends(get_current_user), db: Session = Depen
 @router.post("/{order_id}/reorder")
 def reorder(order_id: int, user=Depends(get_current_user), db: Session = Depends(get_db)):
     """Buy the same product again: re-open a negotiation on the source listing at
-    the previous terms. If that lot is gone, point the buyer to the product page."""
-    from datetime import timedelta
-    from app.core.money import qty as _qty
-    from app.models.common import OfferStatus, utcnow
-    from app.models.marketplace import Offer, OfferVersion
-    from app.services import notify
+    the previous terms. If that lot is gone, fall back to the cheapest active
+    listing of the same commodity, else point the buyer to post an RFQ."""
+    from app.services import recurring
 
     order = _get_order(order_id, db)
     _require_party(order, user, buyer=True)
-    terms = order.accepted_terms or {}
-    line = order.lines[0] if order.lines else None
-    listing = db.get(Listing, line.listing_id) if line and line.listing_id else None
-    commodity_id = terms.get("commodity_id") or (listing.commodity_id if listing else None)
-
-    # Prefer the original lot; if it's gone, fall back to any active listing of the
-    # same commodity (the original seller first, then the cheapest) so a returning
-    # buyer can always reorder.
-    if not listing or listing.status != "open" or _qty(listing.available_qty) <= _qty(0):
-        alts = [l for l in db.scalars(select(Listing).where(
-            Listing.commodity_id == commodity_id, Listing.status == "open"))
-            if l.seller_id != user.id and _qty(l.available_qty) > _qty(0)] if commodity_id else []
-        if not alts:
-            return {"reorderable": False, "commodity_id": commodity_id,
-                    "reason": "No active listing for this product right now. Post a requirement (RFQ) to source it."}
-        alts.sort(key=lambda l: (l.seller_id != order.seller_id, float(l.asking_price)))
-        listing = alts[0]
-
-    want = _qty(terms.get("quantity") or 0)
-    avail = _qty(listing.available_qty)
-    want = min(want, avail) if want > _qty(0) else avail  # clamp to what's left
-
-    offer = Offer(listing_id=listing.id, buyer_id=user.id, seller_id=listing.seller_id,
-                  status=OfferStatus.OPEN)
-    db.add(offer)
-    db.flush()
-    now = utcnow()
-    db.add(OfferVersion(
-        offer_id=offer.id, version_no=1, proposer_role="buyer", proposer_id=user.id,
-        price_per_unit=D(terms.get("price_per_unit") or listing.asking_price),
-        quantity=want, unit=listing.unit,
-        grade_spec_id=terms.get("grade_spec_id") or listing.grade_spec_id,
-        expires_at=now + timedelta(hours=48), created_at=now,
-    ))
-    notify.send(db, user_id=listing.seller_id, title="Repeat offer received",
-                body=f"A returning buyer re-ordered {want} {listing.unit}.",
-                object_type="offer", object_id=offer.id)
+    result = recurring.reorder_offer(db, order, user.id)
     db.commit()
-    return {"reorderable": True, "offer_id": offer.id, "listing_id": listing.id,
-            "commodity_id": listing.commodity_id}
+    return result
+
+
+# --- Recurring (standing) orders -----------------------------------------
+
+class RecurringBody(BaseModel):
+    interval_days: int = 14
+    quantity: float | None = None
+
+
+@router.post("/{order_id}/recurring")
+def set_recurring(order_id: int, body: RecurringBody, user=Depends(get_current_user),
+                  db: Session = Depends(get_db)):
+    """Create (or update) a standing order that re-opens this order's negotiation on
+    a cadence. The buyer still reviews and confirms each resulting order."""
+    from app.models.order import RecurringOrder
+    from app.services import recurring
+
+    order = _get_order(order_id, db)
+    _require_party(order, user, buyer=True)
+    if body.interval_days not in recurring.VALID_INTERVALS:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST,
+                            f"interval_days must be one of {recurring.VALID_INTERVALS}.")
+    if body.quantity is not None and body.quantity <= 0:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "quantity must be positive.")
+    terms = order.accepted_terms or {}
+    commodity_id = terms.get("commodity_id")
+    if commodity_id is None and order.lines and order.lines[0].listing_id:
+        lst = db.get(Listing, order.lines[0].listing_id)
+        commodity_id = lst.commodity_id if lst else None
+
+    # One standing order per (buyer, source order): upsert.
+    ro = db.scalar(select(RecurringOrder).where(
+        RecurringOrder.buyer_id == user.id, RecurringOrder.source_order_id == order.id))
+    if ro is None:
+        ro = RecurringOrder(buyer_id=user.id, source_order_id=order.id)
+        db.add(ro)
+    ro.commodity_id = commodity_id
+    ro.quantity = D(body.quantity) if body.quantity is not None else None
+    ro.interval_days = body.interval_days
+    ro.status = "active"
+    ro.next_run_at = recurring.next_run(body.interval_days)
+    db.flush()
+    audit.record(db, actor_id=user.id, action="recurring.set", object_type="recurring_order",
+                 object_id=str(ro.id), new_values={"interval_days": body.interval_days})
+    db.commit()
+    return recurring.to_json(db, ro)
 
 
 # --- AgriSetu Verified Lot Certificate ------------------------------------

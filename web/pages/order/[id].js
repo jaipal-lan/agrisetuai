@@ -475,6 +475,8 @@ export default function OrderDetail() {
   const [payMethod, setPayMethod] = useState("online");  // "online" | "cod" | "credit"
   const [credit, setCredit] = useState(null);  // business buyer's trade-credit summary
   const [rescheduleAddr, setRescheduleAddr] = useState(false);  // failed-delivery re-address
+  const [recurs, setRecurs] = useState([]);         // buyer's standing orders
+  const [roEvery, setRoEvery] = useState(14);       // chosen repeat interval (days)
 
   useEffect(() => {
     setMe(getUser());
@@ -495,6 +497,14 @@ export default function OrderDetail() {
       api("/carriers?active_only=true").then((cs) => setCarriers(cs.filter((c) => c.kyc_status === "verified"))).catch(() => {});
     }
   }, [me]);
+
+  // The buyer's standing orders, so we can show/manage the repeat for this order.
+  function loadRecurring() {
+    if (me && order && me.id === order.buyer_id) {
+      api("/orders/recurring").then(setRecurs).catch(() => {});
+    }
+  }
+  useEffect(loadRecurring, [me, order?.id]);
 
   // Buyer's saved delivery addresses, loaded when a quote is ready to confirm.
   useEffect(() => {
@@ -1076,6 +1086,62 @@ export default function OrderDetail() {
       {isBuyer && ["delivered_pending_acceptance", "completed", "settled", "partially_refunded", "refunded"].includes(s) && (
         <ReviewBox order={order} />
       )}
+
+      {/* Repeat automatically: a standing order that re-opens this negotiation
+          on a cadence for the buyer to confirm. */}
+      {isBuyer && ["paid", "packing", "ready_for_pickup", "picked_up", "in_transit",
+        "out_for_delivery", "delivered_pending_acceptance", "completed", "settled"].includes(s) && (() => {
+        const ro = recurs.find((r) => r.source_order_id === order.id && r.status !== "cancelled");
+        async function setRo(body) {
+          setErr(null);
+          try { await api(`/orders/${id}/recurring`, { method: "POST", body }); loadRecurring(); }
+          catch (e) { setErr(e.message); }
+        }
+        async function changeRo(rid, statusVal) {
+          setErr(null);
+          try { await api(`/orders/recurring/${rid}`, { method: "POST", body: { status: statusVal } }); loadRecurring(); }
+          catch (e) { setErr(e.message); }
+        }
+        return (
+          <div className="card" style={{ marginTop: 16 }}>
+            <b>🔁 {t("ro_title")}</b>
+            <p className="muted" style={{ fontSize: 13, margin: "4px 0 8px" }}>{t("ro_sub")}</p>
+            {ro ? (
+              <>
+                <div className="between" style={{ fontSize: 13 }}>
+                  <span>{t("ro_status_on").replace("{n}", ro.interval_days)}</span>
+                  <span className={`badge ${ro.status === "active" ? "green" : "grey"}`}>
+                    {ro.status === "active" ? t("ro_active") : t("ro_paused")}
+                  </span>
+                </div>
+                {ro.next_run_at && (
+                  <div className="muted" style={{ fontSize: 13, marginTop: 4 }}>
+                    {t("ro_next")}: {new Date(ro.next_run_at).toLocaleDateString()}
+                  </div>
+                )}
+                <div className="row" style={{ gap: 8, marginTop: 10 }}>
+                  {ro.status === "active" ? (
+                    <button className="ghost" onClick={() => changeRo(ro.id, "paused")}>{t("ro_pause")}</button>
+                  ) : (
+                    <button className="ghost" onClick={() => changeRo(ro.id, "active")}>{t("ro_resume")}</button>
+                  )}
+                  <button className="ghost" onClick={() => changeRo(ro.id, "cancelled")}>{t("ro_cancel")}</button>
+                </div>
+              </>
+            ) : (
+              <div className="row" style={{ gap: 8, alignItems: "center" }}>
+                <label style={{ margin: 0 }}>{t("ro_every")}</label>
+                <select value={roEvery} onChange={(e) => setRoEvery(Number(e.target.value))} style={{ maxWidth: 160 }}>
+                  <option value={7}>7 {t("ro_days")}</option>
+                  <option value={14}>14 {t("ro_days")}</option>
+                  <option value={30}>30 {t("ro_days")}</option>
+                </select>
+                <button onClick={() => setRo({ interval_days: roEvery })}>{t("ro_set")}</button>
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       <h2>{t("history")}</h2>
       <ul className="timeline">
