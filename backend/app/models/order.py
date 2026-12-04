@@ -44,6 +44,34 @@ class Order(Base, TimestampMixin):
     )
 
 
+class RecurringOrder(Base, TimestampMixin):
+    """A buyer's standing order: re-open the same negotiation on a cadence.
+
+    References the source order whose terms (product, price, grade, seller) are
+    reused; the scheduler fires it when `next_run_at` passes, creating a fresh
+    negotiation offer (reusing the one-shot reorder path), then advances the
+    schedule. The buyer still reviews/confirms each resulting order — this
+    automates the ask, not the purchase.
+
+    status: active (fires on schedule) | paused | cancelled.
+    """
+
+    __tablename__ = "recurring_orders"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    buyer_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    source_order_id: Mapped[int] = mapped_column(ForeignKey("orders.id"), index=True)
+    # Snapshot for display + sourcing fallback when the original listing is gone.
+    commodity_id: Mapped[int | None] = mapped_column(ForeignKey("commodities.id"))
+    # None = reuse the source order's quantity.
+    quantity: Mapped[float | None] = mapped_column(Numeric(14, 3))
+    interval_days: Mapped[int] = mapped_column(default=14)  # 7 | 14 | 30
+    status: Mapped[str] = mapped_column(String(12), default="active", index=True)
+    next_run_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    last_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_result: Mapped[str | None] = mapped_column(String(200))
+
+
 class OrderLine(Base):
     __tablename__ = "order_lines"
 
