@@ -2714,6 +2714,58 @@ def run():
     check("buyer cancels the standing order",
           client.post(f"/api/orders/recurring/{rid}", headers=hdr(buyer),
                       json={"status": "cancelled"}).json()["status"] == "cancelled")
+    print("\n== Transport-cost pooling (delivery runs) ==")
+    def _paid_order_to(dest_mandal, q, draft):
+        """A prepaid, paid order to `dest_mandal` (left pre-pickup, so poolable)."""
+        bn = client.post("/api/offers/buy-now", headers=hdr(buyer),
+                         json={"listing_id": listing["id"], "quantity": q})
+        oid = bn.json()["order"]["id"]
+        client.post(f"/api/orders/{oid}/assign-inspection", headers=hdr(manager), json={"agent_id": 3})
+        client.post(f"/api/agent/orders/{oid}/inspection", headers=hdr(agent),
+                    json={"client_draft_id": draft, "gross_weight": q, "tare_weight": 0, "outcome": "pass"})
+        client.post(f"/api/orders/{oid}/buyer-approve", headers=hdr(buyer))
+        client.post(f"/api/orders/{oid}/confirm-quote", headers=hdr(buyer),
+                    json={"to_mandal_id": dest_mandal, "route_km": 40, "payment_method": "online"})
+        client.post(f"/api/orders/{oid}/pay", headers=hdr(buyer))
+        return oid
+
+    pa = _paid_order_to(mandal_id, 100, "draft-pool-a")
+    pb = _paid_order_to(mandal_id, 200, "draft-pool-b")
+    bal0 = client.get("/api/admin/ledger/accounts", headers=hdr(superadmin)).json()["balanced"]
+    check("ledger balanced before pooling", bal0 is True)
+    # Pooling needs at least two orders.
+    check("pooling a single order is rejected",
+          client.post("/api/admin/delivery-runs", headers=hdr(superadmin),
+                      json={"order_ids": [pa]}).status_code == 400)
+    run = client.post("/api/admin/delivery-runs", headers=hdr(superadmin),
+                      json={"order_ids": [pa, pb]})
+    check("ops pool two same-destination orders into a run",
+          run.status_code == 200 and run.json()["order_count"] == 2)
+    rj = run.json()
+    pooled = float(rj["pooled_trip_cost"])
+    rebated = float(rj["total_rebated"])
+    shares = sum(float(o["fair_share"]) for o in rj["orders"])
+    check("pooled trip cost is one trip (the longest leg), shares sum to it",
+          rebated > 0 and abs(shares - pooled) < 0.05)
+    check("each buyer paid more than their pooled share (a real saving)",
+          all(float(o["transport_charge"]) >= float(o["fair_share"]) for o in rj["orders"]))
+    check("ledger stays balanced after the pooling rebates",
+          client.get("/api/admin/ledger/accounts", headers=hdr(superadmin)).json()["balanced"] is True)
+    check("the pooled rebate shows on the buyer's order as a refund",
+          any(float(r["amount"]) > 0 for r in client.get(f"/api/orders/{pb}", headers=hdr(buyer)).json().get("refunds", [])))
+    check("a pooled order cannot be pooled again",
+          client.post("/api/admin/delivery-runs", headers=hdr(superadmin),
+                      json={"order_ids": [pa, pb]}).status_code == 400)
+    # Settle one pooled order end-to-end: transport is paid the fair share, and the
+    # ledger stays balanced (the key correctness check for the whole flow).
+    client.post(f"/api/orders/{pa}/packing-complete", headers=hdr(agent), json={})
+    client.post(f"/api/orders/{pa}/assign-courier", headers=hdr(buyer),
+                json={"courier_id": carrier_id, "vehicle_class": "mini_truck"})
+    for ev in ("picked_up", "in_transit", "out_for_delivery", "delivered"):
+        client.post(f"/api/orders/{pa}/shipment/event", headers=hdr(transport), json={"event": ev})
+    client.post(f"/api/orders/{pa}/acceptance", headers=hdr(buyer))
+    check("ledger balanced after settling a pooled order (transport paid fair share)",
+          client.get("/api/admin/ledger/accounts", headers=hdr(superadmin)).json()["balanced"] is True)
 
     print(f"\n==== {_checks['pass']} passed, {_checks['fail']} failed ====")
     return _checks["fail"] == 0

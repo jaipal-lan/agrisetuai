@@ -23,6 +23,8 @@ from app.models.marketplace import (
     OfferVersion,
 )
 from app.models.order import (
+    DeliveryRun,
+    DeliveryRunOrder,
     Inspection,
     Lot,
     LotEvent,
@@ -83,6 +85,8 @@ __all__ = [
     "ListingMedia",
     "Offer",
     "OfferVersion",
+    "DeliveryRun",
+    "DeliveryRunOrder",
     "Inspection",
     "Lot",
     "LotEvent",
