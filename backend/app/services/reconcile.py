@@ -25,8 +25,8 @@ from app.core.ids import public_id
 from app.core.money import money
 from app.models.common import LedgerDirection
 from app.models.common import OrderStatus as S
-from app.models.common import utcnow
-from app.models.finance import LedgerEntry, Payment, Payout, ReconException
+from app.models.common import ensure_aware, utcnow
+from app.models.finance import CreditLine, LedgerEntry, Payment, Payout, ReconException
 from app.models.order import Order
 from app.services import ledger
 
@@ -169,6 +169,40 @@ def scan(db: Session) -> list[Finding]:
                 f"Clearing account '{acct}' has a negative balance ({bal}): more has been "
                 f"disbursed than accrued.",
                 f"negative_clearing:{acct}", reference=acct, amount=abs(bal)))
+
+    # 6) Trade-credit (pay-later) receivables that are past their due date. These
+    #    are a collections concern, not a ledger error, so they are warnings.
+    now = utcnow()
+    credit_owed: dict[int, Decimal] = {}  # buyer_id -> outstanding, for check 7
+    for p in db.scalars(select(Payment).where(
+            Payment.provider == "credit", Payment.status == "pending_collection")):
+        order = db.get(Order, p.order_id)
+        if order is not None:
+            credit_owed[order.buyer_id] = credit_owed.get(order.buyer_id, money(0)) + money(p.amount)
+        if p.due_at is None:
+            continue
+        due = ensure_aware(p.due_at)
+        if due < now:
+            ref = order.public_id if order else (p.provider_ref or p.idempotency_key)
+            days = (now - due).days
+            findings.append(Finding(
+                "credit_overdue", "warning",
+                f"Credit invoice for order {ref} is {days} day(s) overdue "
+                f"(₹{money(p.amount)} was due {due.date()}).",
+                f"credit_overdue:{p.id}", order_id=p.order_id, reference=ref,
+                amount=money(p.amount)))
+
+    # 7) A credit line whose outstanding exceeds its granted limit (should be
+    #    prevented at checkout, so this catches limit cuts or any drift).
+    for line in db.scalars(select(CreditLine)):
+        used = credit_owed.get(line.buyer_id, money(0))
+        if used > money(line.limit_amount):
+            findings.append(Finding(
+                "credit_over_limit", "warning",
+                f"Buyer {line.buyer_id} owes {used} on credit, over their "
+                f"{money(line.limit_amount)} limit.",
+                f"credit_over_limit:{line.id}", reference=f"buyer:{line.buyer_id}",
+                amount=used - money(line.limit_amount)))
 
     return findings
 

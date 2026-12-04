@@ -16,7 +16,7 @@ from app.models.audit import AuditLog
 from app.models.catalog import Commodity
 from app.models.common import LedgerDirection
 from app.models.common import OrderStatus as S
-from app.models.finance import LedgerEntry, Payout, PayoutBatch, ReconException, WithdrawalRequest
+from app.models.finance import CreditLine, LedgerEntry, Payout, PayoutBatch, ReconException, WithdrawalRequest
 from app.models.location import District, Mandal, State
 from app.models.marketplace import Listing, Offer, RFQ
 from app.models.order import Inspection, Order
@@ -709,6 +709,93 @@ def resolve_exception(exc_id: int, body: ReconResolve, user=Depends(_finance),
                  object_id=str(e.id), new_values={"note": body.note})
     db.commit()
     return reconcile.to_json(db, e)
+
+
+# --- Business trade-credit lines (superadmin-granted, audited) --------------
+
+_superadmin = require_roles(Role.SUPERADMIN)
+
+
+def _credit_line_json(db: Session, line: CreditLine) -> dict:
+    from app.services import credit
+    buyer = db.get(User, line.buyer_id)
+    s = credit.summary(db, line.buyer_id)
+    return {
+        "id": line.id,
+        "buyer_id": line.buyer_id,
+        "buyer_name": (buyer.name if buyer else None) or (buyer.phone if buyer else None),
+        "limit": str(money(line.limit_amount)),
+        "net_days": line.net_days,
+        "status": line.status,
+        "note": line.note,
+        "outstanding": s.get("outstanding", "0.00"),
+        "available": s.get("available", str(money(line.limit_amount))),
+        "overdue_amount": s.get("overdue_amount", "0.00"),
+        "overdue_count": s.get("overdue_count", 0),
+        "granted_by": line.granted_by,
+        "updated_at": line.updated_at.isoformat() if line.updated_at else None,
+    }
+
+
+@router.get("/credit-lines")
+def credit_lines(user=Depends(_staff), db: Session = Depends(get_db)):
+    """All trade-credit lines (with live outstanding/available), plus business
+    buyers who don't yet have one — so a superadmin can grant to them."""
+    lines = list(db.scalars(select(CreditLine).order_by(CreditLine.id.desc())))
+    have = {l.buyer_id for l in lines}
+    ungranted = [
+        {"buyer_id": u.id, "buyer_name": (u.name or u.phone)}
+        for u in db.scalars(select(User).where(User.role == Role.BUYER_BUSINESS))
+        if u.id not in have
+    ]
+    return {"lines": [_credit_line_json(db, l) for l in lines], "ungranted_business_buyers": ungranted}
+
+
+class CreditGrant(BaseModel):
+    buyer_id: int
+    limit_amount: float
+    net_days: int = 15
+    status: str = "active"  # active | suspended
+    note: str | None = None
+
+
+@router.post("/credit-lines")
+def grant_credit_line(body: CreditGrant, user=Depends(_superadmin), db: Session = Depends(get_db)):
+    """Grant a new trade-credit line to a business buyer, or update an existing
+    one (limit / net term / status). Superadmin-only and audited."""
+    from app.services import credit
+
+    buyer = db.get(User, body.buyer_id)
+    if buyer is None or buyer.role != Role.BUYER_BUSINESS:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Credit is available to business buyers only.")
+    if body.net_days not in credit.VALID_NET_DAYS:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST,
+                            f"net_days must be one of {credit.VALID_NET_DAYS}.")
+    if body.limit_amount < 0:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "limit_amount must be >= 0.")
+    if body.status not in ("active", "suspended"):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "status must be active or suspended.")
+
+    line = db.scalar(select(CreditLine).where(CreditLine.buyer_id == body.buyer_id))
+    old = None
+    if line is None:
+        line = CreditLine(buyer_id=body.buyer_id, granted_by=user.id)
+        db.add(line)
+        action = "credit.grant"
+    else:
+        old = {"limit": str(money(line.limit_amount)), "net_days": line.net_days, "status": line.status}
+        action = "credit.update"
+    line.limit_amount = money(body.limit_amount)
+    line.net_days = body.net_days
+    line.status = body.status
+    line.note = body.note
+    db.flush()
+    audit.record(db, actor_id=user.id, action=action, object_type="credit_line",
+                 object_id=str(line.id), old_values=old,
+                 new_values={"buyer_id": body.buyer_id, "limit": str(money(body.limit_amount)),
+                             "net_days": body.net_days, "status": body.status})
+    db.commit()
+    return _credit_line_json(db, line)
 
 
 # --- Farmer withdrawal requests (finance approves -> disburse) -------------

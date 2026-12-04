@@ -18,6 +18,10 @@ class Payment(Base, TimestampMixin):
     amount: Mapped[float] = mapped_column(Numeric(14, 2))
     currency: Mapped[str] = mapped_column(String(4), default="INR")
     status: Mapped[str] = mapped_column(String(16), default="created")  # created|paid|failed|refunded
+    # For a credit (pay-later) capture, when the receivable falls due. The money
+    # is booked at capture and cleared when the buyer settles within this window;
+    # overdue is flagged by reconciliation. NULL for cash/online/COD payments.
+    due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     raw: Mapped[dict | None] = mapped_column(JSON)
 
 
@@ -152,6 +156,31 @@ class Refund(Base, TimestampMixin):
     status: Mapped[str] = mapped_column(String(16), default="posted")
 
 
+class CreditLine(Base, TimestampMixin):
+    """A business buyer's trade-credit facility: they may take delivery now and
+    settle within `net_days`, up to `limit_amount` outstanding at any time.
+
+    Superadmin-granted and audited. The money mechanics reuse the COD receivable
+    path — a credit order books a `credit_receivable` (an asset: the buyer owes
+    us), the order proceeds to PAID so fulfilment runs, and the receivable clears
+    to cash when the buyer settles. Outstanding is NOT stored here (it would
+    drift); it is computed from unsettled credit payments, so the ledger stays the
+    source of truth. One line per buyer (`buyer_id` unique).
+
+    status: active (can charge to credit) | suspended (grant kept, charging off).
+    """
+
+    __tablename__ = "credit_lines"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    buyer_id: Mapped[int] = mapped_column(ForeignKey("users.id"), unique=True, index=True)
+    limit_amount: Mapped[float] = mapped_column(Numeric(14, 2), default=0)
+    net_days: Mapped[int] = mapped_column(default=15)  # 7 | 15 | 30
+    status: Mapped[str] = mapped_column(String(12), default="active", index=True)  # active|suspended
+    granted_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
+    note: Mapped[str | None] = mapped_column(Text)
+
+
 class ReconException(Base, TimestampMixin):
     """A money record that did not reconcile against the double-entry ledger.
 
@@ -174,7 +203,7 @@ class ReconException(Base, TimestampMixin):
     kind: Mapped[str] = mapped_column(String(40), index=True)
     # unbalanced_txn | payment_no_ledger | payment_amount_mismatch |
     # order_paid_no_payment | orphan_payment | payout_no_ledger |
-    # orphan_payout | negative_clearing
+    # orphan_payout | negative_clearing | credit_overdue | credit_over_limit
     severity: Mapped[str] = mapped_column(String(12), default="warning")  # critical|warning
     order_id: Mapped[int | None] = mapped_column(ForeignKey("orders.id"), index=True)
     reference: Mapped[str | None] = mapped_column(String(120))  # txn_group / provider_ref / account

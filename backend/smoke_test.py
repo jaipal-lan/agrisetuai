@@ -2497,6 +2497,150 @@ def run():
     check("a resolved-and-gone exception does not reappear as open",
           all(e["reference"] != "recon-smoke-bad" for e in open_now))
 
+    print("\n== Business trade credit (net terms): grant, pay-later, settle, overdue ==")
+    # A dedicated published listing so these credit orders have their own stock.
+    clr = client.post("/api/listings", headers=hdr(farmer), json={
+        "commodity_id": paddy["id"], "grade_spec_id": grade_id,
+        "total_qty": 1000, "min_order_qty": 100, "asking_price": 25.0,
+        "mandal_id": mandal_id, "harvest_year": 2026, "quality_grade": "A"})
+    credit_listing = clr.json()
+    for _n in range(1, 4):
+        client.post(f"/api/listings/{credit_listing['id']}/media", headers=hdr(farmer),
+                    json={"object_key": f"sample/credit-{_n}.svg", "media_type": "image"})
+    client.post(f"/api/listings/{credit_listing['id']}/publish", headers=hdr(farmer))
+
+    def _credit_order_pending(draft):
+        """Drive a fresh order from this listing to PAYMENT_PENDING (buyer approved)."""
+        bn = client.post("/api/offers/buy-now", headers=hdr(buyer),
+                         json={"listing_id": credit_listing["id"], "quantity": 100})
+        oid = bn.json()["order"]["id"]
+        client.post(f"/api/orders/{oid}/assign-inspection", headers=hdr(manager), json={"agent_id": 3})
+        client.post(f"/api/agent/orders/{oid}/inspection", headers=hdr(agent),
+                    json={"client_draft_id": draft, "gross_weight": 100, "tare_weight": 0, "outcome": "pass"})
+        client.post(f"/api/orders/{oid}/buyer-approve", headers=hdr(buyer))
+        return oid
+
+    # The seeded business buyer has a ₹200000 / net-15 line (no outstanding yet).
+    summ = client.get("/api/orders/credit/summary", headers=hdr(buyer)).json()
+    check("business buyer has a seeded credit line (net-15, nothing outstanding)",
+          summ.get("has_line") is True and summ["net_days"] == 15
+          and float(summ["available"]) == float(summ["limit"]))
+
+    # Place a credit order end-to-end: checkout on credit, then confirm on credit.
+    ca = _credit_order_pending("draft-credit-a")
+    cq = client.post(f"/api/orders/{ca}/confirm-quote", headers=hdr(buyer),
+                     json={"route_km": 40, "payment_method": "credit"}).json()
+    check("checkout records trade credit", cq["quote"]["payment_method"] == "credit")
+    ca_total = float(cq["buyer_total"])
+    buyer_id, farmer_id = cq["buyer_id"], cq["seller_id"]
+    check("online pay refused on a credit order",
+          client.post(f"/api/orders/{ca}/pay", headers=hdr(buyer)).status_code == 409)
+    cc = client.post(f"/api/orders/{ca}/credit-confirm", headers=hdr(buyer)).json()
+    check("credit-confirm moves the order to paid", cc["status"] == "paid")
+    acct = client.get("/api/admin/ledger/accounts", headers=hdr(superadmin)).json()
+    check("credit receivable booked and ledger balanced",
+          acct["balanced"] is True and float(acct["accounts"].get("credit_receivable", "0")) != 0)
+    summ = client.get("/api/orders/credit/summary", headers=hdr(buyer)).json()
+    check("outstanding reflects the credit order with a due date",
+          float(summ["outstanding"]) == ca_total and summ["overdue_count"] == 0
+          and summ["invoices"] and summ["invoices"][0]["due_at"])
+
+    # The buyer settles; the receivable clears to cash and credit frees up again.
+    client.post(f"/api/orders/{ca}/credit-settle", headers=hdr(buyer))
+    acct = client.get("/api/admin/ledger/accounts", headers=hdr(superadmin)).json()
+    check("credit receivable cleared to cash after settle",
+          acct["balanced"] is True and float(acct["accounts"].get("credit_receivable", "0")) == 0.0)
+    check("a second settle on the same order is a 409",
+          client.post(f"/api/orders/{ca}/credit-settle", headers=hdr(buyer)).status_code == 409)
+    summ = client.get("/api/orders/credit/summary", headers=hdr(buyer)).json()
+    check("available restored after settlement",
+          float(summ["outstanding"]) == 0.0 and float(summ["available"]) == float(summ["limit"]))
+
+    # Admin: lines are visible to staff; granting is superadmin-only and validated.
+    cl = client.get("/api/admin/credit-lines", headers=hdr(superadmin)).json()
+    check("admin credit-lines lists the business line with live figures",
+          any(l["buyer_id"] == buyer_id for l in cl["lines"]))
+    check("granting credit is superadmin-only (field leader blocked)",
+          client.post("/api/admin/credit-lines", headers=hdr(manager),
+                      json={"buyer_id": buyer_id, "limit_amount": 50000}).status_code in (401, 403))
+    check("credit cannot be granted to a non-business buyer",
+          client.post("/api/admin/credit-lines", headers=hdr(superadmin),
+                      json={"buyer_id": farmer_id, "limit_amount": 50000}).status_code == 400)
+    check("an invalid net term is rejected",
+          client.post("/api/admin/credit-lines", headers=hdr(superadmin),
+                      json={"buyer_id": buyer_id, "limit_amount": 50000, "net_days": 10}).status_code == 400)
+
+    # Over-limit: cut the limit below an order's value and prove checkout blocks it,
+    # yet the order can still complete another way (so it's never stuck).
+    client.post("/api/admin/credit-lines", headers=hdr(superadmin),
+                json={"buyer_id": buyer_id, "limit_amount": 10, "net_days": 15, "status": "active"})
+    cb = _credit_order_pending("draft-credit-b")
+    over = client.post(f"/api/orders/{cb}/confirm-quote", headers=hdr(buyer),
+                       json={"route_km": 40, "payment_method": "credit"})
+    check("a credit order over the available limit is blocked at checkout", over.status_code == 409)
+    client.post("/api/admin/credit-lines", headers=hdr(superadmin),
+                json={"buyer_id": buyer_id, "limit_amount": 200000, "net_days": 15, "status": "active"})
+    cbq = client.post(f"/api/orders/{cb}/confirm-quote", headers=hdr(buyer),
+                      json={"route_km": 40, "payment_method": "online"}).json()
+    check("the blocked order can still check out online (not stuck)",
+          cbq["quote"]["payment_method"] == "online")
+
+    # Credit declined AFTER the quote is locked (limit cut between confirm-quote and
+    # credit-confirm): the order must not strand in payment_pending — the buyer
+    # re-quotes to online in place and pays.
+    ce = _credit_order_pending("draft-credit-e")
+    ceq = client.post(f"/api/orders/{ce}/confirm-quote", headers=hdr(buyer),
+                      json={"route_km": 40, "payment_method": "credit"}).json()
+    check("a credit quote locks while the buyer is eligible",
+          ceq["quote"]["payment_method"] == "credit" and ceq["status"] == "payment_pending")
+    client.post("/api/admin/credit-lines", headers=hdr(superadmin),
+                json={"buyer_id": buyer_id, "limit_amount": 10, "net_days": 15, "status": "active"})
+    dec = client.post(f"/api/orders/{ce}/credit-confirm", headers=hdr(buyer))
+    check("credit-confirm is declined once the limit is cut mid-flow", dec.status_code == 409)
+    client.post("/api/admin/credit-lines", headers=hdr(superadmin),
+                json={"buyer_id": buyer_id, "limit_amount": 200000, "net_days": 15, "status": "active"})
+    req = client.post(f"/api/orders/{ce}/confirm-quote", headers=hdr(buyer),
+                      json={"payment_method": "online"})
+    check("a declined credit order re-quotes to online in place (not stuck)",
+          req.status_code == 200 and req.json()["quote"]["payment_method"] == "online"
+          and req.json()["status"] == "payment_pending")
+    check("the re-quoted order pays online and reaches paid",
+          client.post(f"/api/orders/{ce}/pay", headers=hdr(buyer)).json()["status"] == "paid")
+    # A paid order can no longer be re-quoted (outside confirmed/payment_pending).
+    check("a paid order can no longer be re-quoted",
+          client.post(f"/api/orders/{ce}/confirm-quote", headers=hdr(buyer),
+                      json={"payment_method": "cod"}).status_code == 409)
+
+    # Overdue: force a credit invoice past due; reconciliation flags it (a warning),
+    # it blocks new credit, and it clears once settled.
+    cc2 = _credit_order_pending("draft-credit-c")
+    client.post(f"/api/orders/{cc2}/confirm-quote", headers=hdr(buyer),
+                json={"route_km": 40, "payment_method": "credit"})
+    client.post(f"/api/orders/{cc2}/credit-confirm", headers=hdr(buyer))
+    from datetime import timedelta as _td
+    from app.models.finance import Payment as _Pay
+    _s = SessionLocal()
+    _p = _s.scalar(_sel(_Pay).where(_Pay.order_id == cc2, _Pay.provider == "credit"))
+    _p.due_at = utcnow() - _td(days=3)
+    _s.commit()
+    _s.close()
+    client.post("/api/admin/payments/reconcile", headers=hdr(superadmin))
+    excC = client.get("/api/admin/payments/exceptions", headers=hdr(superadmin)).json()["exceptions"]
+    over_ex = next((e for e in excC if e["kind"] == "credit_overdue"), None)
+    check("reconciliation flags an overdue credit invoice (warning)",
+          over_ex is not None and over_ex["severity"] == "warning")
+    cd = _credit_order_pending("draft-credit-d")
+    blocked = client.post(f"/api/orders/{cd}/confirm-quote", headers=hdr(buyer),
+                          json={"route_km": 40, "payment_method": "credit"})
+    check("an overdue buyer cannot place a new credit order", blocked.status_code == 409)
+    client.post(f"/api/orders/{cc2}/credit-settle", headers=hdr(superadmin))
+    client.post("/api/admin/payments/reconcile", headers=hdr(superadmin))
+    still = client.get("/api/admin/payments/exceptions?status=open", headers=hdr(superadmin)).json()["exceptions"]
+    check("the overdue exception clears once the invoice is settled",
+          all(e["kind"] != "credit_overdue" for e in still))
+    acctF = client.get("/api/admin/ledger/accounts", headers=hdr(superadmin)).json()
+    check("ledger balanced after staff settles the overdue credit", acctF["balanced"] is True)
+
     print(f"\n==== {_checks['pass']} passed, {_checks['fail']} failed ====")
     return _checks["fail"] == 0
 

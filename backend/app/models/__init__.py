@@ -4,6 +4,7 @@ from app.models.barcode import Bag, BagScan
 from app.models.carrier import Carrier
 from app.models.catalog import Commodity, GradeSpec, Variety
 from app.models.finance import (
+    CreditLine,
     Invoice,
     InvoiceCounter,
     LedgerEntry,
@@ -64,6 +65,7 @@ __all__ = [
     "Commodity",
     "GradeSpec",
     "Variety",
+    "CreditLine",
     "Invoice",
     "InvoiceCounter",
     "LedgerEntry",
