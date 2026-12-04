@@ -876,6 +876,12 @@ export default function OrderDetail() {
                     onClick={() => act(`/orders/${id}/credit-confirm`, undefined, { "Idempotency-Key": order.public_id })}>
               {t("credit_confirm_btn")}
             </button>
+            {/* If credit isn't available (limit cut, overdue, etc.), the buyer can
+                still complete the order by paying another way — re-quotes in place. */}
+            <button className="ghost" style={{ marginTop: 8 }} disabled={busy}
+                    onClick={() => act(`/orders/${id}/confirm-quote`, { payment_method: "online" })}>
+              {t("credit_pay_another_way")}
+            </button>
             <ReturnPolicyNote />
           </Action>
         ) : order.quote?.payment_method === "cod" ? (

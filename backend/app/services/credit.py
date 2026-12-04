@@ -113,7 +113,9 @@ def summary(db: Session, buyer_id: int) -> dict:
                 "due_at": ensure_aware(p.due_at).isoformat() if p.due_at else None,
                 "overdue": bool(p.due_at is not None and ensure_aware(p.due_at) < now),
             }
-            for p in sorted(owed, key=lambda p: (p.due_at or now))
+            # Sort by due date (soonest first); payments without one go last.
+            # ensure_aware keeps naive (SQLite) and aware (Postgres) comparable.
+            for p in sorted(owed, key=lambda p: (p.due_at is None, ensure_aware(p.due_at) if p.due_at else now))
         ],
     }
 

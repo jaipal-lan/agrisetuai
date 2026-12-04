@@ -2585,6 +2585,32 @@ def run():
     check("the blocked order can still check out online (not stuck)",
           cbq["quote"]["payment_method"] == "online")
 
+    # Credit declined AFTER the quote is locked (limit cut between confirm-quote and
+    # credit-confirm): the order must not strand in payment_pending — the buyer
+    # re-quotes to online in place and pays.
+    ce = _credit_order_pending("draft-credit-e")
+    ceq = client.post(f"/api/orders/{ce}/confirm-quote", headers=hdr(buyer),
+                      json={"route_km": 40, "payment_method": "credit"}).json()
+    check("a credit quote locks while the buyer is eligible",
+          ceq["quote"]["payment_method"] == "credit" and ceq["status"] == "payment_pending")
+    client.post("/api/admin/credit-lines", headers=hdr(superadmin),
+                json={"buyer_id": buyer_id, "limit_amount": 10, "net_days": 15, "status": "active"})
+    dec = client.post(f"/api/orders/{ce}/credit-confirm", headers=hdr(buyer))
+    check("credit-confirm is declined once the limit is cut mid-flow", dec.status_code == 409)
+    client.post("/api/admin/credit-lines", headers=hdr(superadmin),
+                json={"buyer_id": buyer_id, "limit_amount": 200000, "net_days": 15, "status": "active"})
+    req = client.post(f"/api/orders/{ce}/confirm-quote", headers=hdr(buyer),
+                      json={"payment_method": "online"})
+    check("a declined credit order re-quotes to online in place (not stuck)",
+          req.status_code == 200 and req.json()["quote"]["payment_method"] == "online"
+          and req.json()["status"] == "payment_pending")
+    check("the re-quoted order pays online and reaches paid",
+          client.post(f"/api/orders/{ce}/pay", headers=hdr(buyer)).json()["status"] == "paid")
+    # A paid order can no longer be re-quoted (outside confirmed/payment_pending).
+    check("a paid order can no longer be re-quoted",
+          client.post(f"/api/orders/{ce}/confirm-quote", headers=hdr(buyer),
+                      json={"payment_method": "cod"}).status_code == 409)
+
     # Overdue: force a credit invoice past due; reconciliation flags it (a warning),
     # it blocks new credit, and it clears once settled.
     cc2 = _credit_order_pending("draft-credit-c")

@@ -632,17 +632,27 @@ def confirm_quote(
     user=Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Lock the server-computed quote onto a CONFIRMED order and move to PAYMENT_PENDING."""
+    """Lock the server-computed quote onto a CONFIRMED order and move to PAYMENT_PENDING.
+
+    An unpaid PAYMENT_PENDING order may be re-quoted (re-run) to change the payment
+    method or delivery before paying — e.g. to fall back to online/COD after a
+    credit confirmation was declined, so a credit order is never stranded. Once a
+    payment is captured the quote is immutable and returned as-is."""
     from app.api.pricing import active_rule_for, order_pricing_context
     from app.services import distance
     from app.services.pricing_engine import QuoteInput, compute
 
     order = _get_order(order_id, db)
     _require_party(order, user, buyer=True)
-    if order.status != S.CONFIRMED:
-        raise HTTPException(status.HTTP_409_CONFLICT, "Order is not in CONFIRMED state")
+    if order.status not in (S.CONFIRMED, S.PAYMENT_PENDING):
+        raise HTTPException(status.HTTP_409_CONFLICT, "Order is not awaiting a quote")
+    # A locked quote is normally returned as-is (idempotent). But an unpaid
+    # PAYMENT_PENDING order may re-quote (switch payment method / address) — only
+    # once no payment has been captured; after that the quote is frozen.
     if order.quote is not None:
-        return _order_json(order, db, user)  # idempotent: already quoted
+        if db.scalar(select(Payment).where(Payment.order_id == order.id)) is not None:
+            return _order_json(order, db, user)  # a payment exists — immutable
+        # else fall through and recompute with the new terms/method below
 
     terms = order.accepted_terms
     product_value = D(terms["price_per_unit"]) * D(terms["quantity"])
@@ -691,7 +701,10 @@ def confirm_quote(
         ok, reason = _credit.can_charge(db, order.buyer_id, order.buyer_total)
         if not ok:
             raise HTTPException(status.HTTP_409_CONFLICT, _CREDIT_REASON.get(reason, "Credit not available."))
-    _safe_transition(db, order, S.PAYMENT_PENDING, actor_id=user.id, reason_code="quote_locked")
+    # Move to PAYMENT_PENDING on the first lock; a re-quote of an already-pending
+    # order just updates the quote in place (no same-state transition).
+    if order.status == S.CONFIRMED:
+        _safe_transition(db, order, S.PAYMENT_PENDING, actor_id=user.id, reason_code="quote_locked")
     db.commit()
     return _order_json(order, db, user)
 
