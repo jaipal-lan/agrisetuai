@@ -134,9 +134,12 @@ def accept_and_settle(db: Session, order: Order, *, actor_id: int | None,
             db.add(Payout(order_id=order.id, seller_id=order.seller_id, amount=net,
                           status="pending", idempotency_key=idem))
 
-    # Accrue the transport partner's payout the same way.
+    # Accrue the transport partner's payout the same way. For a pooled order this
+    # is the shared (fair-share) cost of the one trip, not a full trip each —
+    # keeping transport_payable balanced after the pooling rebate to the buyer.
+    from app.services import delivery_runs
     q = order.quote or {}
-    charge = money(q.get("transport_charge", 0))
+    charge = delivery_runs.transport_payout_basis(db, order)
     shipment = db.scalar(select(Shipment).where(Shipment.order_id == order.id))
     transport_user = shipment.carrier_id if shipment else None
     if charge > money(0) and transport_user:

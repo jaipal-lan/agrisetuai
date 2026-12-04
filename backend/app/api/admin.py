@@ -19,7 +19,7 @@ from app.models.common import OrderStatus as S
 from app.models.finance import CreditLine, LedgerEntry, Payout, PayoutBatch, ReconException, WithdrawalRequest
 from app.models.location import District, Mandal, State
 from app.models.marketplace import Listing, Offer, RFQ
-from app.models.order import Inspection, Order
+from app.models.order import DeliveryRun, Inspection, Order
 from app.models.support import Dispute, SupportTicket
 from app.models.user import AgentProfile, BuyerProfile, FarmerProfile, Organisation, User
 from app.services import audit, fraud, kyc, ledger, notify, reconcile
@@ -796,6 +796,44 @@ def grant_credit_line(body: CreditGrant, user=Depends(_superadmin), db: Session 
                              "net_days": body.net_days, "status": body.status})
     db.commit()
     return _credit_line_json(db, line)
+
+
+# --- Delivery runs: transport-cost pooling ---------------------------------
+
+@router.get("/delivery-runs/candidates")
+def delivery_run_candidates(user=Depends(_staff), db: Session = Depends(get_db)):
+    """Poolable orders (paid, pre-pickup, prepaid) grouped by destination mandal,
+    for destinations with two or more — so ops can pool a shared delivery trip."""
+    from app.services import delivery_runs
+    return {"groups": delivery_runs.candidates(db)}
+
+
+@router.get("/delivery-runs")
+def delivery_runs_list(user=Depends(_staff), db: Session = Depends(get_db)):
+    """Formed delivery runs (most recent first)."""
+    from app.services import delivery_runs
+    rows = db.scalars(select(DeliveryRun).order_by(DeliveryRun.id.desc()))
+    return {"runs": [delivery_runs.to_json(db, r) for r in rows]}
+
+
+class PoolRunBody(BaseModel):
+    order_ids: list[int]
+
+
+@router.post("/delivery-runs")
+def create_delivery_run(body: PoolRunBody, user=Depends(_staff), db: Session = Depends(get_db)):
+    """Pool the given orders into one delivery run: split one trip's cost pro-rata
+    by weight, refund each buyer the difference, and record the run. Ops only."""
+    from app.services import delivery_runs
+
+    try:
+        run = delivery_runs.create_run(db, body.order_ids, actor_id=user.id)
+    except delivery_runs.PoolError as e:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
+    audit.record(db, actor_id=user.id, action="delivery_run.create", object_type="delivery_run",
+                 object_id=run.public_id, new_values={"orders": body.order_ids})
+    db.commit()
+    return delivery_runs.to_json(db, run)
 
 
 # --- Farmer withdrawal requests (finance approves -> disburse) -------------

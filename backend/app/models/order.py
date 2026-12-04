@@ -72,6 +72,49 @@ class RecurringOrder(Base, TimestampMixin):
     last_result: Mapped[str | None] = mapped_column(String(200))
 
 
+class DeliveryRun(Base, TimestampMixin):
+    """A pooled delivery: several paid orders headed to the same destination
+    mandal share one trip. Each order was quoted (and paid) a full transport
+    charge; pooling splits one trip's cost across them pro-rata by billable
+    weight, refunds each buyer the difference, and pays the transport partner the
+    shared (pooled) amount at settlement instead of a full trip each.
+
+    status: open (formed) | dispatched | completed.
+    """
+
+    __tablename__ = "delivery_runs"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    public_id: Mapped[str] = mapped_column(String(24), unique=True, index=True)
+    destination_mandal_id: Mapped[int | None] = mapped_column(ForeignKey("mandals.id"), index=True)
+    status: Mapped[str] = mapped_column(String(12), default="open", index=True)
+    pooled_trip_cost: Mapped[float] = mapped_column(Numeric(14, 2), default=0)
+    total_billable_kg: Mapped[float] = mapped_column(Numeric(14, 3), default=0)
+    order_count: Mapped[int] = mapped_column(default=0)
+    created_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
+
+    members: Mapped[list["DeliveryRunOrder"]] = relationship(back_populates="run")
+
+
+class DeliveryRunOrder(Base):
+    """One order's membership in a pooled delivery run, with the per-order split:
+    its billable weight, the original transport charge it paid, the pooled
+    `fair_share` (what transport is paid for it) and the `rebate` refunded to the
+    buyer (= transport_charge - fair_share)."""
+
+    __tablename__ = "delivery_run_orders"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    run_id: Mapped[int] = mapped_column(ForeignKey("delivery_runs.id"), index=True)
+    order_id: Mapped[int] = mapped_column(ForeignKey("orders.id"), unique=True, index=True)
+    billable_kg: Mapped[float] = mapped_column(Numeric(14, 3))
+    transport_charge: Mapped[float] = mapped_column(Numeric(14, 2))
+    fair_share: Mapped[float] = mapped_column(Numeric(14, 2))
+    rebate: Mapped[float] = mapped_column(Numeric(14, 2))
+
+    run: Mapped[DeliveryRun] = relationship(back_populates="members")
+
+
 class OrderLine(Base):
     __tablename__ = "order_lines"
 

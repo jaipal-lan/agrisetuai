@@ -1203,6 +1203,7 @@ export default function Admin() {
       {["field_manager", "superadmin"].includes(me?.role) && <WithdrawalsAdmin />}
 
       {["field_manager", "superadmin"].includes(me?.role) && <CreditLinesAdmin me={me} />}
+      {["field_leader", "field_manager", "superadmin"].includes(me?.role) && <DeliveryRunsAdmin />}
 
       {["field_manager", "superadmin"].includes(me?.role) && <BarcodeTracking me={me} />}
 
@@ -1260,6 +1261,90 @@ function MoqRow({ c, onSave }) {
 }
 
 // Lightweight inline horizontal bar chart (no chart library).
+// Logistics: pool paid, pre-pickup orders headed to the same destination into one
+// delivery run — splits one trip's cost across them and refunds each buyer.
+function DeliveryRunsAdmin() {
+  const { t } = useI18n();
+  const [groups, setGroups] = useState([]);
+  const [runs, setRuns] = useState([]);
+  const [err, setErr] = useState(null);
+  const [msg, setMsg] = useState(null);
+  const [busy, setBusy] = useState(false);
+
+  function load() {
+    api("/admin/delivery-runs/candidates").then((d) => setGroups(d.groups || [])).catch((e) => setErr(e.message));
+    api("/admin/delivery-runs").then((d) => setRuns(d.runs || [])).catch(() => {});
+  }
+  useEffect(() => { load(); }, []);
+
+  async function pool(g) {
+    setErr(null); setMsg(null); setBusy(true);
+    try {
+      const r = await api("/admin/delivery-runs", { method: "POST", body: { order_ids: g.orders.map((o) => o.order_id) } });
+      setMsg(t("dr_pooled_msg").replace("{id}", r.public_id).replace("{amt}", r.total_rebated));
+      load();
+    } catch (e) { setErr(e.message); } finally { setBusy(false); }
+  }
+
+  return (
+    <>
+      <h2>{t("dr_title")}</h2>
+      <p className="muted" style={{ fontSize: 14, marginTop: -8 }}>{t("dr_sub")}</p>
+      {err && <div className="error">{err}</div>}
+      {msg && <div className="ok">{msg}</div>}
+
+      {groups.length === 0 ? (
+        <p className="muted">{t("dr_none_candidates")}</p>
+      ) : (
+        <div style={{ display: "grid", gap: 10 }}>
+          {groups.map((g) => (
+            <div key={g.destination_mandal_id} className="card">
+              <div className="between" style={{ flexWrap: "wrap", gap: 8 }}>
+                <div>
+                  <b>{g.destination || `Mandal ${g.destination_mandal_id}`}</b>
+                  <span className="muted"> · {g.order_count} {t("dr_orders")}</span>
+                  <div className="muted" style={{ fontSize: 13 }}>
+                    {t("dr_current")}: ₹{g.current_transport_total} → {t("dr_pooled")}: ₹{g.pooled_trip_cost}
+                    {" · "}<b style={{ color: "var(--green-600, #2e7d32)" }}>{t("dr_saving")}: ₹{g.potential_saving}</b>
+                  </div>
+                  <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
+                    {g.orders.map((o) => o.public_id).join(", ")}
+                  </div>
+                </div>
+                <button disabled={busy} onClick={() => pool(g)}>{t("dr_pool_btn")}</button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {runs.length > 0 && (
+        <div className="table-wrap" style={{ overflowX: "auto", marginTop: 12 }}>
+          <table>
+            <thead>
+              <tr>
+                <th>{t("dr_run")}</th><th>{t("dr_dest")}</th><th>{t("dr_orders")}</th>
+                <th>{t("dr_pooled_cost")}</th><th>{t("dr_rebated")}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {runs.map((r) => (
+                <tr key={r.id}>
+                  <td>{r.public_id}</td>
+                  <td>{r.destination || "—"}</td>
+                  <td>{r.order_count}</td>
+                  <td>₹{r.pooled_trip_cost}</td>
+                  <td>₹{r.total_rebated}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </>
+  );
+}
+
 // Finance: farmer withdrawal requests — approve (disburses their accrued payouts)
 // or reject.
 function WithdrawalsAdmin() {
