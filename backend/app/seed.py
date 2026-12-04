@@ -335,6 +335,13 @@ def seed_users(db: Session, mandals: dict) -> dict:
     if not db.scalar(select(BuyerProfile).where(BuyerProfile.user_id == buyer.id)):
         db.add(BuyerProfile(user_id=buyer.id, buyer_type="business",
                             verification_status="verified"))
+    # Sample trade-credit line so the business buyer can demo "pay on terms" and
+    # the superadmin credit screen has a row. Superadmin edits limit/term live.
+    from app.models.finance import CreditLine
+    if not db.scalar(select(CreditLine).where(CreditLine.buyer_id == buyer.id)):
+        db.add(CreditLine(buyer_id=buyer.id, limit_amount=D("200000"), net_days=15,
+                          status="active", granted_by=users[Role.SUPERADMIN].id,
+                          note="Pilot sample — adjust in Admin → Credit lines"))
     agent = users[Role.FIELD_AGENT]
     if not db.scalar(select(AgentProfile).where(AgentProfile.user_id == agent.id)):
         db.add(AgentProfile(user_id=agent.id, skill_level="Field Agricultural Advisor",

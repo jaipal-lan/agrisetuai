@@ -178,6 +178,15 @@ def _order_json(order: Order, db: Session, viewer=None, invoice_number=None, det
     return out
 
 
+# Why a buyer can't put an order on credit, as a buyer-readable message.
+_CREDIT_REASON = {
+    "no_credit_line": "No trade-credit line is set up for this account. Contact us to apply.",
+    "credit_suspended": "Your trade-credit line is on hold. Please contact us.",
+    "credit_overdue": "You have an overdue credit invoice. Settle it before ordering on credit.",
+    "credit_limit_exceeded": "This order would exceed your available credit. Pay down the balance or pay another way.",
+}
+
+
 def _safe_transition(db, order, to, **kw):
     try:
         transition(db, order, to, **kw)
@@ -200,6 +209,16 @@ def my_orders(user=Depends(get_current_user), db: Session = Depends(get_db)):
         ):
             nums[oid] = number
     return [_order_json(o, db, user, nums.get(o.id), detail=False) for o in rows]
+
+
+@router.get("/credit/summary")
+def credit_summary(user=Depends(get_current_user), db: Session = Depends(get_db)):
+    """The signed-in buyer's trade-credit facility: limit, outstanding, available,
+    overdue, and the open invoices. {has_line: false} when none is set up.
+
+    Declared before ``/{order_id}`` so the literal path isn't captured as an id."""
+    from app.services import credit
+    return credit.summary(db, user.id)
 
 
 @router.get("/{order_id}")
@@ -656,11 +675,22 @@ def confirm_quote(
     ))
     qjson = quote.to_json()
     qjson["route_km_source"] = route.source
-    qjson["payment_method"] = "cod" if body.payment_method == "cod" else "online"
+    qjson["payment_method"] = (
+        body.payment_method if body.payment_method in ("cod", "credit") else "online"
+    )
     order.quote = qjson
     order.pricing_rule_version = rule.version
     order.buyer_total = money(quote.buyer_total)
     order.seller_payable = money(quote.seller_payable)
+    # Credit (pay-later) is business-only and gated on an available line, checked
+    # here so the order never locks into a method the buyer can't complete.
+    if qjson["payment_method"] == "credit":
+        from app.services import credit as _credit
+        if user.role != Role.BUYER_BUSINESS:
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "Trade credit is for business buyers only.")
+        ok, reason = _credit.can_charge(db, order.buyer_id, order.buyer_total)
+        if not ok:
+            raise HTTPException(status.HTTP_409_CONFLICT, _CREDIT_REASON.get(reason, "Credit not available."))
     _safe_transition(db, order, S.PAYMENT_PENDING, actor_id=user.id, reason_code="quote_locked")
     db.commit()
     return _order_json(order, db, user)
@@ -672,7 +702,8 @@ def capture_order_payment(db: Session, order: Order, *, idempotency_key: str,
                           provider: str = "mock", provider_ref: str | None = None,
                           actor_id: int | None = None,
                           cash_account: str = "cash_clearing",
-                          payment_status: str = "paid") -> bool:
+                          payment_status: str = "paid",
+                          due_at=None) -> bool:
     """Idempotently capture an order's payment and post the full ledger.
 
     Returns True if a capture was performed, False on idempotent replay. Does NOT
@@ -696,7 +727,10 @@ def capture_order_payment(db: Session, order: Order, *, idempotency_key: str,
     q = order.quote
     buyer_total = money(order.buyer_total)
     txn = f"pay:{order.public_id}"
-    debit_memo = "COD receivable (collect on delivery)" if cash_account == "cod_receivable" else "buyer payment captured"
+    debit_memo = {
+        "cod_receivable": "COD receivable (collect on delivery)",
+        "credit_receivable": "credit receivable (buyer pays on terms)",
+    }.get(cash_account, "buyer payment captured")
     platform_rev = money(q["service_fee"]) + money(q.get("seller_commission", "0"))
     legs = [
         Leg(cash_account, LedgerDirection.DEBIT, buyer_total, debit_memo),
@@ -711,7 +745,8 @@ def capture_order_payment(db: Session, order: Order, *, idempotency_key: str,
     ledger.post(db, txn_group=txn, legs=legs, order_id=order.id, currency=q["currency"])
     db.add(Payment(
         order_id=order.id, provider=provider, provider_ref=provider_ref or txn,
-        idempotency_key=idempotency_key, amount=buyer_total, currency=q["currency"], status=payment_status,
+        idempotency_key=idempotency_key, amount=buyer_total, currency=q["currency"],
+        status=payment_status, due_at=due_at,
     ))
     _safe_transition(db, order, S.PAID, actor_id=actor_id, reason_code="payment_captured")
     audit.record(db, actor_id=actor_id, action="order.pay", object_type="order",
@@ -746,6 +781,64 @@ def cod_confirm(
     capture_order_payment(db, order, idempotency_key=idem, provider="cod",
                           cash_account="cod_receivable", payment_status="pending_collection",
                           actor_id=user.id)
+    db.commit()
+    return _order_json(order, db, user)
+
+
+@router.post("/{order_id}/credit-confirm")
+def credit_confirm(
+    order_id: int,
+    idempotency_key: str | None = Header(default=None),
+    user=Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Place a credit (pay-later) order: book the amount as a credit receivable
+    (the buyer owes us), set a due date from the buyer's net term, and move the
+    order to PAID so inspection/packing/delivery proceed. The receivable clears
+    when the buyer settles (``/credit-settle``). Business buyers only, gated on an
+    active line with available headroom and nothing overdue."""
+    from app.services import credit
+
+    order = _get_order(order_id, db)
+    _require_party(order, user, buyer=True)
+    if (order.quote or {}).get("payment_method") != "credit":
+        raise HTTPException(status.HTTP_409_CONFLICT,
+                            "This order is not set to trade credit. Choose 'On credit' at checkout.")
+    if user.role != Role.BUYER_BUSINESS:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Trade credit is for business buyers only.")
+    ok, reason = credit.can_charge(db, order.buyer_id, order.buyer_total)
+    if not ok:
+        raise HTTPException(status.HTTP_409_CONFLICT, _CREDIT_REASON.get(reason, "Credit not available."))
+    line = credit.get_line(db, order.buyer_id)
+    idem = idempotency_key or f"credit:{order.public_id}"
+    capture_order_payment(db, order, idempotency_key=idem, provider="credit",
+                          cash_account="credit_receivable", payment_status="pending_collection",
+                          actor_id=user.id, due_at=credit.due_date(line))
+    db.commit()
+    return _order_json(order, db, user)
+
+
+@router.post("/{order_id}/credit-settle")
+def credit_settle(
+    order_id: int,
+    user=Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Settle an order's outstanding credit receivable (the buyer has paid us).
+
+    The buyer themselves, or finance staff recording an offline settlement, may
+    call this. Posts the cash-in / receivable-down ledger move and marks the
+    credit invoice paid. Idempotent — a second call on a settled order is a 409."""
+    from app.services import credit
+
+    order = _get_order(order_id, db)
+    staff = user.role in (Role.SUPERADMIN, Role.FIELD_MANAGER)
+    if not staff and user.id != order.buyer_id:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Not permitted for this order")
+    if not credit.settle_order(db, order, actor_id=user.id):
+        raise HTTPException(status.HTTP_409_CONFLICT, "No outstanding credit on this order.")
+    audit.record(db, actor_id=user.id, action="credit.settle", object_type="order",
+                 object_id=order.public_id, new_values={"amount": str(order.buyer_total)})
     db.commit()
     return _order_json(order, db, user)
 
@@ -798,9 +891,13 @@ def pay(
         )
     order = _get_order(order_id, db)
     _require_party(order, user, buyer=True)
-    if (order.quote or {}).get("payment_method") == "cod":
+    pm = (order.quote or {}).get("payment_method")
+    if pm == "cod":
         raise HTTPException(status.HTTP_409_CONFLICT,
                             "This is a cash-on-delivery order — confirm it with COD, not online pay.")
+    if pm == "credit":
+        raise HTTPException(status.HTTP_409_CONFLICT,
+                            "This is a credit (pay-later) order — confirm it on credit, not online pay.")
     idem = idempotency_key or gen_idem()
     capture_order_payment(db, order, idempotency_key=idem, provider="mock", actor_id=user.id)
     db.commit()

@@ -1202,6 +1202,8 @@ export default function Admin() {
 
       {["field_manager", "superadmin"].includes(me?.role) && <WithdrawalsAdmin />}
 
+      {["field_manager", "superadmin"].includes(me?.role) && <CreditLinesAdmin me={me} />}
+
       {["field_manager", "superadmin"].includes(me?.role) && <BarcodeTracking me={me} />}
 
       <ServiceAreasAdmin me={me} />
@@ -1836,6 +1838,130 @@ function PricingAdmin() {
 // Staff catalogue management: add products (any staff) and the removal flow
 // (leader/manager request -> superadmin approve/reject/restore).
 const CAT_OPTS = ["vegetable", "fruit", "cereal", "pulse", "oilseed", "spice", "dairy_meat", "other"];
+
+// Business trade-credit lines: grant/edit a buyer's limit + net term (superadmin),
+// and watch outstanding / available / overdue for every line (finance + superadmin).
+function CreditLinesAdmin({ me }) {
+  const { t } = useI18n();
+  const [data, setData] = useState(null);
+  const [form, setForm] = useState({ buyer_id: "", limit_amount: "", net_days: 15, status: "active", note: "" });
+  const [err, setErr] = useState(null);
+  const [msg, setMsg] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const isSuper = me?.role === "superadmin";
+
+  function load() { api("/admin/credit-lines").then(setData).catch((e) => setErr(e.message)); }
+  useEffect(() => { load(); }, []);
+
+  function editLine(l) {
+    setForm({ buyer_id: String(l.buyer_id), limit_amount: l.limit, net_days: l.net_days,
+              status: l.status, note: l.note || "" });
+  }
+
+  async function save(e) {
+    e.preventDefault(); setErr(null); setMsg(null);
+    if (!form.buyer_id || form.limit_amount === "") return;
+    setBusy(true);
+    try {
+      await api("/admin/credit-lines", { method: "POST", body: {
+        buyer_id: Number(form.buyer_id), limit_amount: Number(form.limit_amount),
+        net_days: Number(form.net_days), status: form.status, note: form.note.trim() || null } });
+      setMsg(t("adm_credit_saved"));
+      setForm({ buyer_id: "", limit_amount: "", net_days: 15, status: "active", note: "" });
+      load();
+    } catch (e) { setErr(e.message); } finally { setBusy(false); }
+  }
+
+  if (!data) return null;
+  const buyerOpts = [
+    ...data.ungranted_business_buyers.map((b) => ({ id: b.buyer_id, name: b.buyer_name, has: false })),
+    ...data.lines.map((l) => ({ id: l.buyer_id, name: l.buyer_name, has: true })),
+  ];
+
+  return (
+    <>
+      <h2>{t("adm_credit_title")}</h2>
+      <p className="muted" style={{ fontSize: 14, marginTop: -8 }}>{t("adm_credit_sub")}</p>
+      {err && <div className="error">{err}</div>}
+      {msg && <div className="ok">{msg}</div>}
+
+      {isSuper && (
+        <form className="card" onSubmit={save}>
+          <div className="form-grid">
+            <label>{t("adm_credit_buyer")}
+              <select value={form.buyer_id} onChange={(e) => setForm((f) => ({ ...f, buyer_id: e.target.value }))}>
+                <option value="">—</option>
+                {buyerOpts.map((b) => (
+                  <option key={b.id} value={b.id}>{b.name || `#${b.id}`}{b.has ? ` · ${t("adm_credit_has")}` : ""}</option>
+                ))}
+              </select>
+            </label>
+            <label>{t("adm_credit_limit")} (₹)
+              <input inputMode="decimal" value={form.limit_amount}
+                     onChange={(e) => setForm((f) => ({ ...f, limit_amount: e.target.value }))} />
+            </label>
+            <label>{t("adm_credit_term")}
+              <select value={form.net_days} onChange={(e) => setForm((f) => ({ ...f, net_days: e.target.value }))}>
+                <option value={7}>{t("adm_credit_net")} 7</option>
+                <option value={15}>{t("adm_credit_net")} 15</option>
+                <option value={30}>{t("adm_credit_net")} 30</option>
+              </select>
+            </label>
+            <label>{t("status")}
+              <select value={form.status} onChange={(e) => setForm((f) => ({ ...f, status: e.target.value }))}>
+                <option value="active">{t("adm_credit_active")}</option>
+                <option value="suspended">{t("adm_credit_suspended")}</option>
+              </select>
+            </label>
+          </div>
+          <label style={{ marginTop: 8 }}>{t("adm_credit_note")}
+            <input value={form.note} onChange={(e) => setForm((f) => ({ ...f, note: e.target.value }))} />
+          </label>
+          <button type="submit" disabled={busy || !form.buyer_id || form.limit_amount === ""}
+                  style={{ marginTop: 10 }}>{t("adm_credit_save")}</button>
+        </form>
+      )}
+
+      {data.lines.length === 0 ? (
+        <p className="muted">{t("adm_credit_none")}</p>
+      ) : (
+        <div className="table-wrap" style={{ overflowX: "auto" }}>
+          <table>
+            <thead>
+              <tr>
+                <th>{t("adm_credit_buyer")}</th><th>{t("adm_credit_limit")}</th>
+                <th>{t("adm_credit_outstanding")}</th><th>{t("adm_credit_available")}</th>
+                <th>{t("adm_credit_overdue")}</th><th>{t("adm_credit_term")}</th>
+                <th>{t("status")}</th>{isSuper && <th />}
+              </tr>
+            </thead>
+            <tbody>
+              {data.lines.map((l) => (
+                <tr key={l.id}>
+                  <td>{l.buyer_name || `#${l.buyer_id}`}</td>
+                  <td>₹{l.limit}</td>
+                  <td>₹{l.outstanding}</td>
+                  <td>₹{l.available}</td>
+                  <td style={{ color: Number(l.overdue_amount) > 0 ? "var(--amber-600)" : undefined }}>
+                    {Number(l.overdue_amount) > 0 ? `₹${l.overdue_amount} (${l.overdue_count})` : "—"}
+                  </td>
+                  <td>{t("adm_credit_net")} {l.net_days}</td>
+                  <td>
+                    <span className="badge" style={{
+                      background: l.status === "active" ? "var(--line)" : "var(--amber-600)",
+                      color: l.status === "active" ? "var(--ink)" : "#fff",
+                    }}>{t(`adm_credit_${l.status}`)}</span>
+                  </td>
+                  {isSuper && <td><button className="ghost" onClick={() => editLine(l)}>{t("adm_credit_edit")}</button></td>}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </>
+  );
+}
 
 function CatalogManager({ me }) {
   const { t } = useI18n();

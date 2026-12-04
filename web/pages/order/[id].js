@@ -472,7 +472,8 @@ export default function OrderDetail() {
   const [addrId, setAddrId] = useState("");
   const [newAddr, setNewAddr] = useState(null);     // from AddressPicker ("deliver elsewhere")
   const [addingAddr, setAddingAddr] = useState(false);
-  const [payMethod, setPayMethod] = useState("online");  // "online" | "cod"
+  const [payMethod, setPayMethod] = useState("online");  // "online" | "cod" | "credit"
+  const [credit, setCredit] = useState(null);  // business buyer's trade-credit summary
   const [rescheduleAddr, setRescheduleAddr] = useState(false);  // failed-delivery re-address
 
   useEffect(() => {
@@ -503,6 +504,14 @@ export default function OrderDetail() {
         const def = list.find((a) => a.is_default) || list[0];
         if (def) setAddrId(String(def.id));
       }).catch(() => {});
+    }
+  }, [me, order?.status]);
+
+  // Business buyer's trade-credit facility (limit / available / overdue), so we
+  // can offer "pay on credit" at checkout and show what's outstanding.
+  useEffect(() => {
+    if (me && order && me.id === order.buyer_id && me.role === "buyer_business") {
+      api("/orders/credit/summary").then(setCredit).catch(() => {});
     }
   }, [me, order?.status]);
 
@@ -576,6 +585,41 @@ export default function OrderDetail() {
         </div>
       )}
       <Certificate orderId={id} />
+
+      {/* Trade-credit: outstanding + due date + settle, for a placed credit order. */}
+      {isBuyer && order.quote?.payment_method === "credit" &&
+        ["paid", "packing", "ready_for_pickup", "picked_up", "in_transit", "out_for_delivery",
+         "delivered_pending_acceptance", "completed", "settled"].includes(s) && (() => {
+        const inv = (credit?.invoices || []).find((i) => i.order_public_id === order.public_id);
+        return (
+          <div className="card" style={{ marginTop: 16, borderLeft: `4px solid ${inv?.overdue ? "var(--amber-600)" : "var(--green-600)"}` }}>
+            <b>🧾 {t("credit_card_title")}</b>
+            {inv ? (
+              <>
+                <div className="between" style={{ fontSize: 13, marginTop: 6 }}>
+                  <span className="muted">{t("credit_outstanding")}</span><span>₹{inv.amount}</span>
+                </div>
+                <div className="between" style={{ fontSize: 13 }}>
+                  <span className="muted">{t("credit_due")}</span>
+                  <span style={{ color: inv.overdue ? "var(--amber-600)" : undefined }}>
+                    {inv.due_at ? new Date(inv.due_at).toLocaleDateString() : "—"}
+                    {inv.overdue ? ` · ${t("credit_overdue_tag")}` : ""}
+                  </span>
+                </div>
+                <button style={{ marginTop: 10 }} disabled={busy}
+                        onClick={async () => {
+                          await act(`/orders/${id}/credit-settle`);
+                          api("/orders/credit/summary").then(setCredit).catch(() => {});
+                        }}>
+                  {t("credit_settle_btn")}
+                </button>
+              </>
+            ) : (
+              <div className="ok" style={{ fontSize: 13, marginTop: 6 }}>{t("credit_settled")}</div>
+            )}
+          </div>
+        );
+      })()}
 
       {/* Reverse-logistics return pickup (buyer + staff see its live state). */}
       {order.return_request && (
@@ -772,9 +816,21 @@ export default function OrderDetail() {
                     onClick={() => setPayMethod("online")}>💳 {t("pay_online")}</button>
             <button type="button" className={payMethod === "cod" ? "seg-on" : ""}
                     onClick={() => setPayMethod("cod")}>💵 {t("pay_cod")}</button>
+            {credit?.has_line && credit.status === "active" && (
+              <button type="button" className={payMethod === "credit" ? "seg-on" : ""}
+                      onClick={() => setPayMethod("credit")}>🧾 {t("pay_credit")}</button>
+            )}
           </div>
           {payMethod === "cod" && (
             <div className="muted" style={{ fontSize: 12, marginTop: 6 }}>{t("cod_note")}</div>
+          )}
+          {payMethod === "credit" && credit?.has_line && (
+            <div className="muted" style={{ fontSize: 12, marginTop: 6 }}>
+              {t("credit_avail")}: <b>₹{credit.available}</b> · {t("credit_net")} {credit.net_days} {t("credit_days")}
+              {Number(credit.overdue_amount) > 0 && (
+                <span style={{ color: "var(--amber-600)" }}> · ⚠ {t("credit_overdue_warn")}</span>
+              )}
+            </div>
           )}
 
           <div style={{ marginTop: 12 }}>
@@ -808,9 +864,21 @@ export default function OrderDetail() {
         </Action>
       )}
 
-      {/* Buyer: pay — online (provider/mock) or confirm a cash-on-delivery order */}
+      {/* Buyer: pay — online (provider/mock), cash-on-delivery, or on credit */}
       {isBuyer && s === "payment_pending" && (
-        order.quote?.payment_method === "cod" ? (
+        order.quote?.payment_method === "credit" ? (
+          <Action>
+            <h3>🧾 {t("pay_credit")} — ₹{order.buyer_total}</h3>
+            <p className="muted" style={{ fontSize: 13 }}>
+              {t("credit_confirm_note")}{credit?.net_days ? ` (${t("credit_net")} ${credit.net_days} ${t("credit_days")})` : ""}.
+            </p>
+            <button disabled={busy}
+                    onClick={() => act(`/orders/${id}/credit-confirm`, undefined, { "Idempotency-Key": order.public_id })}>
+              {t("credit_confirm_btn")}
+            </button>
+            <ReturnPolicyNote />
+          </Action>
+        ) : order.quote?.payment_method === "cod" ? (
           <Action>
             <h3>💵 {t("pay_cod")} — ₹{order.buyer_total}</h3>
             <p className="muted" style={{ fontSize: 13 }}>{t("cod_note")}.</p>
