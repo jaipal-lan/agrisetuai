@@ -196,9 +196,14 @@ def _serialize(listing: Listing, seller: User | None = None, db: Session | None 
         # Per-listing unit wins (farmer's choice); fall back to the commodity default.
         data["unit"] = listing.unit or (commodity.unit if commodity else "kg")
         # Mandi-price anchor: today's government modal for this commodity + how this
-        # listing's price compares. Cache-fed in bulk views (no per-listing query).
-        ref = (mandi.reference_from_index(cache.get("mandi") or {}, data["commodity"])
-               if cache is not None else mandi.reference(db, data["commodity"]))
+        # listing's price compares. State-preferred (the listing's own state, else
+        # national). Cache-fed in bulk views (no per-listing query).
+        if cache is not None:
+            st = (cache.get("mandal_state") or {}).get(listing.mandal_id)
+            ref = mandi.reference_from_index(cache.get("mandi") or {}, data["commodity"], st)
+        else:
+            st = mandi.state_for_mandal(db, listing.mandal_id)
+            ref = mandi.reference(db, data["commodity"], st)
         anc = mandi.anchor(ref, listing.asking_price, data["unit"])
         if anc:
             data["mandi"] = anc
@@ -248,6 +253,7 @@ def _serialize_many(db: Session, listings: list[Listing]) -> list[dict]:
         "rating": _ratings_by_seller(db, seller_ids),
         "village": {},
         "mandi": mandi.build_index(db),
+        "mandal_state": mandi.mandal_state_index(db),
     }
     if seller_ids:
         for fp in db.scalars(select(FarmerProfile).where(FarmerProfile.user_id.in_(seller_ids))):
@@ -460,8 +466,9 @@ def _fresh_row(l: Listing, db: Session) -> dict:
         "seller_rating_count": seller_rating_count,
         "image": img,
         "listed_at": l.created_at.isoformat() if l.created_at else None,
-        "mandi": mandi.anchor(mandi.reference(db, c.name) if c else None,
-                              l.asking_price, (c.unit if c else "kg") or "kg"),
+        "mandi": mandi.anchor(
+            mandi.reference(db, c.name, mandi.state_for_mandal(db, l.mandal_id)) if c else None,
+            l.asking_price, (c.unit if c else "kg") or "kg"),
     }
 
 

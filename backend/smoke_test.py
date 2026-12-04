@@ -1309,6 +1309,26 @@ def run():
           ref["available"] is True and float(ref["modal_per_kg"]) == 22.5 and ref["market_count"] == 5)
     check("mandi reference is graceful for an unpriced commodity",
           client.get("/api/market-prices/reference", params={"commodity": "Nonesuch"}).json()["available"] is False)
+    check("mandi reference defaults to the national median (basis national)",
+          ref["basis"] == "national")
+    # State-preferred anchoring: a state that reports Paddy uses its own median
+    # (Andhra Pradesh = Guntur 2300 -> 23.0/kg), not the national 22.5.
+    ap = client.get("/api/market-prices/reference",
+                    params={"commodity": "Paddy", "state": "Andhra Pradesh"}).json()
+    check("mandi reference prefers the listing's state when it reports the commodity",
+          ap["available"] is True and ap["basis"] == "state"
+          and ap["scope_state"] == "Andhra Pradesh" and float(ap["modal_per_kg"]) == 23.0)
+    # A state with no Paddy rows falls back to the national median.
+    kl = client.get("/api/market-prices/reference",
+                    params={"commodity": "Paddy", "state": "Kerala"}).json()
+    check("mandi reference falls back to national when the state has no rows",
+          kl["basis"] == "national" and float(kl["modal_per_kg"]) == 22.5)
+    # mandal_id resolves to its state server-side and anchors well-formed.
+    mref = client.get("/api/market-prices/reference",
+                      params={"commodity": "Paddy", "mandal_id": mandal_id}).json()
+    check("mandi reference resolves a mandal_id to its state",
+          mref["available"] is True and mref["basis"] in ("state", "national")
+          and (mref["basis"] != "state" or mref["scope_state"]))
 
     print("\n== Market price feed (data.gov.in / AGMARKNET) ==")
     # Unconfigured by default: the admin refresh reports "not configured" cleanly.
