@@ -14,6 +14,7 @@ from app.models.finance import (
     Refund,
     WithdrawalRequest,
 )
+from app.models.hub import Hub, HubAgent, Intake, StockItem
 from app.models.location import District, Mandal, State
 from app.models.marketplace import (
     RFQ,
@@ -80,6 +81,10 @@ __all__ = [
     "District",
     "Mandal",
     "State",
+    "Hub",
+    "HubAgent",
+    "Intake",
+    "StockItem",
     "RFQ",
     "Listing",
     "ListingMedia",
