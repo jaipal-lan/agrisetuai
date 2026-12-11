@@ -2767,6 +2767,77 @@ def run():
     check("ledger balanced after settling a pooled order (transport paid fair share)",
           client.get("/api/admin/ledger/accounts", headers=hdr(superadmin)).json()["balanced"] is True)
 
+    print("\n== Procurement ledger (v2 agent->farmer, two-sided) ==")
+    from sqlalchemy import select as _select
+    from app.core.database import SessionLocal
+    from app.core.money import D as _D, money as _money
+    from app.models.catalog import Commodity as _Commodity
+    from app.models.common import LedgerDirection as _LD
+    from app.models.finance import LedgerEntry as _LedgerEntry
+    from app.models.hub import Hub as _Hub, Intake as _Intake
+    from app.models.user import User as _User
+    from app.services import ledger as _ledger, procurement as _procurement
+    from app.api.admin import _disburse_payouts
+
+    def _global_balance(_db):
+        bal = _money(0)
+        for row in _db.scalars(_select(_LedgerEntry)):
+            amt = _money(row.amount)
+            bal += amt if row.direction == _LD.CREDIT else -amt
+        return bal
+
+    _db = SessionLocal()
+    try:
+        _f = _db.scalar(_select(_User).where(_User.phone == "919000000003"))
+        _com = _db.scalar(_select(_Commodity))
+        _hub = _Hub(name="Test Kendra", status="active")
+        _db.add(_hub); _db.flush()
+        _intake = _Intake(
+            hub_id=_hub.id, farmer_id=_f.id, agent_id=_f.id, commodity_id=_com.id,
+            net_weight=_D("100"), procurement_price_per_kg=_D("20"),
+            procurement_total=_D("2000"), status="received",
+        )
+        _db.add(_intake); _db.flush()
+        check("the ledger is globally balanced to start", _global_balance(_db) == _money(0))
+        check("farmer procurement accounts start empty",
+              _ledger.account_balance(_db, "farmer_procurement_payable") == _money(0)
+              and _ledger.account_balance(_db, "godown_inventory") == _money(0)
+              and _ledger.account_balance(_db, "farmer_clearing") == _money(0))
+
+        _procurement.post_intake_payable(_db, _intake); _db.flush()
+        check("intake posts the farmer procurement payable",
+              _ledger.account_balance(_db, "farmer_procurement_payable") == _money("2000"))
+        check("intake debits the godown inventory asset",
+              _ledger.account_balance(_db, "godown_inventory") == _money("-2000"))
+        check("ledger stays balanced after intake", _global_balance(_db) == _money(0))
+        _procurement.post_intake_payable(_db, _intake); _db.flush()
+        check("posting the same intake again is idempotent",
+              _ledger.account_balance(_db, "farmer_procurement_payable") == _money("2000"))
+
+        _po = _procurement.approve_farmer_payment(_db, _intake); _db.flush()
+        check("approving payment clears the procurement payable",
+              _ledger.account_balance(_db, "farmer_procurement_payable") == _money(0))
+        check("the approved amount moves to farmer_clearing",
+              _ledger.account_balance(_db, "farmer_clearing") == _money("2000"))
+        check("a pending farmer payout is accrued",
+              _po is not None and _po.payee_type == "farmer" and _po.status == "pending"
+              and _money(_po.amount) == _money("2000"))
+        check("ledger stays balanced after approval", _global_balance(_db) == _money(0))
+        check("approving again is idempotent (no duplicate payout)",
+              _procurement.approve_farmer_payment(_db, _intake) is _po)
+
+        _cash_before = _ledger.account_balance(_db, "cash_clearing")
+        _disburse_payouts(_db, [_po], created_by=_f.id, note="smoke farmer payout"); _db.flush()
+        check("disbursement clears farmer_clearing",
+              _ledger.account_balance(_db, "farmer_clearing") == _money(0))
+        check("the farmer's cash is paid out of cash_clearing",
+              _ledger.account_balance(_db, "cash_clearing") - _cash_before == _money("2000"))
+        check("the farmer payout is marked processed", _po.status == "processed")
+        check("ledger stays balanced after disbursement", _global_balance(_db) == _money(0))
+        _db.rollback()  # self-contained section; leave the smoke DB untouched
+    finally:
+        _db.close()
+
     print(f"\n==== {_checks['pass']} passed, {_checks['fail']} failed ====")
     return _checks["fail"] == 0
 

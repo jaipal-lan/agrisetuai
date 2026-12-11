@@ -577,9 +577,16 @@ def _disburse_payouts(db, payouts, *, created_by, note=None):
     total = money(0)
     for p in payouts:
         amt = money(p.amount)
-        is_transport = getattr(p, "payee_type", "seller") == "transport"
-        clearing = "transport_clearing" if is_transport else "seller_clearing"
-        who = "transport partner" if is_transport else "seller"
+        ptype = getattr(p, "payee_type", "seller")
+        is_transport = ptype == "transport"
+        clearing = {
+            "transport": "transport_clearing",
+            "farmer": "farmer_clearing",
+        }.get(ptype, "seller_clearing")
+        who = {
+            "transport": "transport partner",
+            "farmer": "farmer",
+        }.get(ptype, "seller")
         ledger.post(
             db,
             txn_group=f"payout_batch:{batch.public_id}:{p.order_id}",
