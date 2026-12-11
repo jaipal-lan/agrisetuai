@@ -42,7 +42,7 @@ _PAID_OR_BEYOND = [str(s) for s in (
 # Clearing accounts hold money set aside to pay out (credited when a payout is
 # accrued at settlement, debited when it is disbursed), so their balance is
 # accrued-minus-disbursed and must never go negative.
-_CLEARING_ACCOUNTS = ("seller_clearing", "transport_clearing")
+_CLEARING_ACCOUNTS = ("seller_clearing", "transport_clearing", "farmer_clearing")
 
 
 @dataclass
