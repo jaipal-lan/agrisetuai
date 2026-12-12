@@ -13,7 +13,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models.catalog import Commodity
-from app.models.marketplace import Listing
+from app.models.hub import StockItem
 from app.models.order import Lot, Order, ReturnRequest
 from app.services.order_acceptance import _is_perishable
 
@@ -24,9 +24,9 @@ SETTLED_RETURN_STATES = {"received", "closed", "waived"}
 
 def _commodity_for_line(db: Session, line) -> Commodity | None:
     cid = None
-    if line.listing_id:
-        lst = db.get(Listing, line.listing_id)
-        cid = lst.commodity_id if lst else None
+    if line.stock_item_id:
+        si = db.get(StockItem, line.stock_item_id)
+        cid = si.commodity_id if si else None
     if cid is None and line.lot_id:
         lot = db.get(Lot, line.lot_id)
         cid = lot.commodity_id if lot else None

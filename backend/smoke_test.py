@@ -254,63 +254,6 @@ def run():
     mandals = client.get("/api/locations/mandals", params={"district_id": 1}).json()
     mandal_id = mandals[0]["id"] if mandals else None
 
-    r = client.post("/api/listings", headers=hdr(farmer), json={
-        "commodity_id": paddy["id"], "grade_spec_id": grade_id,
-        "total_qty": 1000, "min_order_qty": 100, "asking_price": 25.0,
-        "mandal_id": mandal_id, "harvest_year": 2026,
-        "quality_grade": "A", "defect_pct": 2.5, "defect_notes": "Minor broken grains",
-    })
-    check("farmer creates listing", r.status_code == 201)
-    listing = r.json()
-    check("listing starts as draft", listing["status"] == "draft")
-    check("listing records quality grade + defects",
-          listing["quality_grade"] == "A" and listing["defect_pct"] == "2.50"
-          and listing["defect_notes"] == "Minor broken grains")
-    # Per-listing selling unit + farm geo pin.
-    pl = client.post("/api/listings", headers=hdr(farmer), json={
-        "commodity_id": paddy["id"], "grade_spec_id": grade_id, "total_qty": 100,
-        "min_order_qty": 2, "asking_price": 30, "mandal_id": mandal_id, "harvest_year": 2026,
-        "unit": "piece", "latitude": 16.24, "longitude": 80.64})
-    check("listing honours a per-listing unit + geo pin",
-          pl.status_code == 201 and pl.json()["unit"] == "piece" and pl.json()["latitude"] == 16.24)
-    # New farmer-declared fields buyers rely on: variety, availability date,
-    # negotiable flag, and a pickup/handover note.
-    pvars = client.get(f"/api/catalog/commodities/{paddy['id']}/varieties").json()
-    var_id = pvars[0]["id"] if pvars else None
-    fl = client.post("/api/listings", headers=hdr(farmer), json={
-        "commodity_id": paddy["id"], "grade_spec_id": grade_id, "total_qty": 500,
-        "min_order_qty": 10, "asking_price": 28, "mandal_id": mandal_id, "harvest_year": 2026,
-        "variety_id": var_id, "available_from": "2026-12-01", "negotiable": False,
-        "pickup_terms": "Farm-gate pickup, mornings"})
-    flj = fl.json()
-    check("listing honours variety / availability / negotiable / pickup",
-          fl.status_code == 201 and flj["negotiable"] is False
-          and flj["available_from"] == "2026-12-01"
-          and flj["pickup_terms"] == "Farm-gate pickup, mornings"
-          and (var_id is None or flj["variety_id"] == var_id))
-    # Server-side guards mirror the form validation (invalid input -> 422).
-    check("min order above total is rejected",
-          client.post("/api/listings", headers=hdr(farmer), json={
-              "commodity_id": paddy["id"], "total_qty": 10, "min_order_qty": 50,
-              "asking_price": 5, "mandal_id": mandal_id}).status_code == 422)
-    check("defects over 100% is rejected",
-          client.post("/api/listings", headers=hdr(farmer), json={
-              "commodity_id": paddy["id"], "total_qty": 10, "min_order_qty": 1,
-              "asking_price": 5, "defect_pct": 150, "mandal_id": mandal_id}).status_code == 422)
-    check("negative quantity is rejected (422)",
-          client.post("/api/listings", headers=hdr(farmer), json={
-              "commodity_id": paddy["id"], "total_qty": -5, "min_order_qty": 1,
-              "asking_price": 10, "mandal_id": mandal_id}).status_code == 422)
-    check("zero asking price is rejected (422)",
-          client.post("/api/listings", headers=hdr(farmer), json={
-              "commodity_id": paddy["id"], "total_qty": 10, "min_order_qty": 1,
-              "asking_price": 0, "mandal_id": mandal_id}).status_code == 422)
-    # Location defaults to the farmer's own mandal when the form omits it, so the
-    # listing still appears under "near you" and shows a place.
-    dl = client.post("/api/listings", headers=hdr(farmer), json={
-        "commodity_id": paddy["id"], "total_qty": 20, "min_order_qty": 1, "asking_price": 9})
-    check("listing location defaults to the farmer's mandal",
-          dl.status_code == 201 and dl.json()["mandal_id"] is not None)
     from app.services.pricing_engine import billable_kg_for as _bkg
     check("transport billable-kg converts quintal to 100kg",
           str(_bkg("quintal", 2)) == "200.000" and str(_bkg("kg", 5)) == "5.000")
@@ -367,169 +310,75 @@ def run():
                       json={"approve": False})
     check("superadmin can reject a removal (product stays active)",
           rej.status_code == 200 and rej.json()["active"] is True and rej.json()["pending_deletion"] is False)
-    # A sample video attaches as video media (separate from the 3 image requirement).
-    client.post(f"/api/listings/{listing['id']}/media", headers=hdr(farmer),
-                json={"object_key": "sample/paddy-clip.mp4", "media_type": "video"})
-    check("listing exposes a sample video",
-          client.get(f"/api/listings/{listing['id']}").json()["video"] == "sample/paddy-clip.mp4")
-
-    # Publishing requires at least 3 sample images.
-    r = client.post(f"/api/listings/{listing['id']}/publish", headers=hdr(farmer))
-    check("publish blocked without 3 images", r.status_code == 400)
-    for n in range(1, 4):
-        client.post(f"/api/listings/{listing['id']}/media", headers=hdr(farmer),
-                    json={"object_key": f"sample/paddy-test-{n}.svg", "media_type": "image"})
-    r = client.post(f"/api/listings/{listing['id']}/publish", headers=hdr(farmer))
-    check("listing published after images", r.json()["status"] == "open")
-
-    # Remove one photo (seller can delete/replace individual media).
-    lj = client.get(f"/api/listings/{listing['id']}").json()
-    mid = lj["media"][0]["id"]
-    check("listing media exposes an id", isinstance(mid, int))
-    dr = client.delete(f"/api/listings/{listing['id']}/media/{mid}", headers=hdr(farmer))
-    check("seller removes one listing photo",
-          dr.status_code == 200 and len(dr.json()["media"]) == len(lj["media"]) - 1)
-    check("a non-owner cannot delete someone's listing media",
-          client.delete(f"/api/listings/{listing['id']}/media/{lj['media'][1]['id']}",
-                        headers=hdr(buyer)).status_code in (403, 404))
-    # Re-add so the listing still has its 3 images for later steps.
-    client.post(f"/api/listings/{listing['id']}/media", headers=hdr(farmer),
-                json={"object_key": "sample/paddy-test-readd.svg", "media_type": "image"})
-
-    # Agent verifies the listing at the farm gate, leaving a comment.
-    r = client.post(f"/api/listings/{listing['id']}/verify", headers=hdr(agent),
-                    json={"note": "Weight sampled; grade consistent."})
-    vj = r.json()
-    check("agent verifies listing", vj["agent_verified"] is True)
-    check("agent comment stored on listing", vj["verification_note"] == "Weight sampled; grade consistent.")
-    check("listing exposes grade spec", vj.get("grade") is not None)
-
-    found = client.get("/api/listings", params={"commodity_id": paddy["id"]}).json()
-    check("listing appears in search", any(x["id"] == listing["id"] for x in found))
-    check("seller phone NOT leaked in search", "phone" not in found[0]["seller"])
-    mine = next(x for x in found if x["id"] == listing["id"])
-    check("listing shows place (mandal)", mine["place"]["mandal"] is not None)
-    check("listing shows image count", mine["image_count"] >= 3)
-
-    # Product view: same product from multiple farmers/places, out-of-stock flagged.
-    prod = client.get(f"/api/listings/products/{paddy['id']}").json()
-    check("product view lists offerings", prod["offering_count"] >= 1)
-    check("product view aggregates places", isinstance(prod["places"], list))
-    grid = client.get("/api/listings/products").json()
-    check("product grid returns commodities", any(p["commodity_id"] == paddy["id"] for p in grid))
-
-    # MOQ guard: an offer below the minimum order quantity is rejected.
-    r = client.post("/api/offers", headers=hdr(buyer), json={
-        "listing_id": listing["id"], "price_per_unit": 22.0, "quantity": 10,
-    })
-    check("offer below MOQ rejected", r.status_code == 400)
-
-    print("\n== Negotiation (offer -> counter -> accept) ==")
-    r = client.post("/api/offers", headers=hdr(buyer), json={
-        "listing_id": listing["id"], "price_per_unit": 22.0, "quantity": 500,
-    })
-    check("buyer opens offer", r.status_code == 201)
-    offer = r.json()
-    check("offer has version 1", offer["versions"][0]["version_no"] == 1)
-    check("offer carries product context", bool(offer["product"]) and offer["product"]["commodity"] == "Paddy")
-    check("new offer awaits the seller", offer["awaiting_role"] == "seller" and offer["expired"] is False)
-    check("offer exposes a latest-terms summary + countdown",
-          offer["latest"]["version_no"] == 1 and offer["expires_in_seconds"] > 0)
-
-    # Buyer cannot accept own proposal.
-    r = client.post(f"/api/offers/{offer['id']}/accept", headers=hdr(buyer))
-    check("buyer cannot accept own proposal", r.status_code == 409)
-
-    # Seller counters at 24.
-    r = client.post(f"/api/offers/{offer['id']}/counter", headers=hdr(farmer), json={
-        "price_per_unit": 24.0, "quantity": 500,
-    })
-    check("seller counters (v2)", len(r.json()["versions"]) == 2)
-    check("after counter it awaits the buyer", r.json()["awaiting_role"] == "buyer")
-
-    # Seller cannot counter again (awaiting buyer).
-    r = client.post(f"/api/offers/{offer['id']}/counter", headers=hdr(farmer), json={
-        "price_per_unit": 23.5, "quantity": 500,
-    })
-    check("seller cannot counter twice in a row", r.status_code == 409)
-
-    # Immutability: v1 price unchanged after counter.
-    hist = client.get(f"/api/offers/{offer['id']}/history", headers=hdr(buyer)).json()
-    check("offer v1 immutable (still 22.00)", hist[0]["price_per_unit"] == "22.00")
-
-    # Buyer accepts v2 -> provisional order + reserved stock.
-    r = client.post(f"/api/offers/{offer['id']}/accept", headers=hdr(buyer))
-    check("buyer accepts counter", r.status_code == 200)
-    order = r.json()["order"]
-    order_id = order["id"]
-    check("order provisional", order["status"] == "provisional_agreement")
-    check("accepted terms snapshot price 24.00", order["accepted_terms"]["price_per_unit"] == "24.00")
-
-    relisting = client.get(f"/api/listings/{listing['id']}").json()
-    check("500 kg reserved on listing", relisting["reserved_qty"] == "500.000")
-    check("available now 500 kg", relisting["available_qty"] == "500.000")
-
-    # Offer-expiry: a zero-TTL offer lapses and cannot be acted on.
-    r = client.post("/api/offers", headers=hdr(buyer), json={
-        "listing_id": listing["id"], "price_per_unit": 22.0, "quantity": 100, "ttl_hours": 0,
-    })
-    check("zero-TTL offer reports expired on creation", r.json()["expired"] is True)
-    exp_id = r.json()["id"]
-    lst_offers = client.get("/api/offers", headers=hdr(buyer)).json()
-    exp_o = next(o for o in lst_offers if o["id"] == exp_id)
-    check("expired offer auto-flips to expired status", exp_o["status"] == "expired")
-    r = client.post(f"/api/offers/{exp_id}/accept", headers=hdr(farmer))
-    check("cannot accept an expired offer", r.status_code == 409)
-
-    print("\n== Inspection ==")
-    r = client.post(f"/api/orders/{order_id}/assign-inspection", headers=hdr(manager),
-                    json={"agent_id": 3})
-    check("manager assigns inspection", r.json()["status"] == "inspection_assigned")
-
-    # Assignment must target a real field agent — a mis-assignment would strand it.
-    buyer_uid = client.get("/api/auth/me", headers=hdr(buyer)).json().get("id")
-    r = client.post(f"/api/orders/{order_id}/assign-inspection", headers=hdr(manager),
-                    json={"agent_id": buyer_uid or 999999})
-    check("assign-inspection rejects a non-agent assignee", r.status_code == 400)
-    r = client.post(f"/api/orders/{order_id}/assign-inspection", headers=hdr(manager),
-                    json={"agent_id": 999999})
-    check("assign-inspection rejects an unknown assignee", r.status_code == 400)
-
-    jobs = client.get("/api/agent/jobs", headers=hdr(agent)).json()
-    check("agent sees assigned job", any(j["order_id"] == order_id for j in jobs))
-
-    # Idempotent offline draft.
-    insp_body = {
-        "client_draft_id": "draft-abc-1", "gross_weight": 505, "tare_weight": 5,
-        "scale_ref": "SCALE-1", "outcome": "pass",
-        "checklist": {"foreign_matter": "low"},
-        "evidence": ["priv:kyc/x.jpg"],
-    }
-    # Inspection sanity checks: tare over gross, and out-of-range percentages,
-    # are rejected before they can advance the order.
-    rbad = client.post(f"/api/agent/orders/{order_id}/inspection", headers=hdr(agent),
-                       json={"gross_weight": 100, "tare_weight": 120, "outcome": "pass"})
-    check("inspection rejects tare above gross (422)", rbad.status_code == 422)
-    rbad = client.post(f"/api/agent/orders/{order_id}/inspection", headers=hdr(agent),
-                       json={"gross_weight": 100, "outcome": "pass", "checklist": {"moisture_pct": 150}})
-    check("inspection rejects a percentage over 100 (422)", rbad.status_code == 422)
-    r = client.post(f"/api/agent/orders/{order_id}/inspection", headers=hdr(agent), json=insp_body)
-    check("agent submits pass", r.json()["order_status"] == "buyer_approval_pending")
-    r2 = client.post(f"/api/agent/orders/{order_id}/inspection", headers=hdr(agent), json=insp_body)
-    check("duplicate draft deduped", r2.json().get("duplicate") is True)
-    # Offline photo-evidence sync path: the agent uploads an inspection photo and
-    # gets an object_key to attach as evidence (what the field app flushes on sync).
+    # Media upload sanity (used across the app for photos/evidence).
     import base64 as _b64
     _png = _b64.b64decode(
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==")
     up = client.post("/api/media/upload", headers=hdr(agent),
-                     files={"file": ("inspection.png", _png, "image/png")})
-    check("agent uploads an inspection photo", up.status_code == 200 and bool(up.json().get("object_key")))
+                     files={"file": ("photo.png", _png, "image/png")})
+    check("media upload returns an object key", up.status_code == 200 and bool(up.json().get("object_key")))
 
-    print("\n== Approval, quote, payment ==")
-    r = client.post(f"/api/orders/{order_id}/buyer-approve", headers=hdr(buyer))
-    check("buyer approves -> confirmed", r.json()["status"] == "confirmed")
+    print("\n== Pipeline order (v2 hub model: buy shelf stock -> CONFIRMED) ==")
+    # The downstream order pipeline (quote -> pay -> pack -> deliver -> settle, plus
+    # disputes / returns / credit / pooling) runs on a godown shelf order. Seed one
+    # at the demo hub: set the Paddy shelf price to 24.00 and buy 500 kg so the
+    # pipeline economics are deterministic.
+    _mine = client.get("/api/hubs/mine", headers=hdr(agent)).json()
+    hub_id = _mine[0]["id"]
+    _stock = client.get(f"/api/hubs/{hub_id}/stock", headers=hdr(agent)).json()
+    paddy_stock = next(s for s in _stock if s["commodity"] == paddy["name"])
+    paddy_stock_id = paddy_stock["id"]
+    client.patch(f"/api/hubs/stock/{paddy_stock_id}", headers=hdr(agent),
+                 json={"shelf_price": 24.0})
 
+    def _stock_row(sid):
+        rows = client.get(f"/api/hubs/{hub_id}/stock", headers=hdr(agent)).json()
+        return next(s for s in rows if s["id"] == sid)
+    avail_before = float(_stock_row(paddy_stock_id)["available_qty"])
+
+    r = client.post(f"/api/stock/{paddy_stock_id}/buy", headers=hdr(buyer),
+                    json={"quantity": 500})
+    check("buyer buys 500 kg from shelf -> CONFIRMED order",
+          r.status_code == 201 and r.json()["order"]["status"] == "confirmed")
+    order = r.json()["order"]
+    order_id = order["id"]
+    check("shelf order snapshots price 24.00 / qty 500",
+          float(order["accepted_terms"]["price_per_unit"]) == 24.0
+          and float(order["accepted_terms"]["quantity"]) == 500.0)
+    check("shelf order marks its hub source", order["accepted_terms"]["source"] == "hub")
+    check("500 kg reserved on the shelf item",
+          avail_before - float(_stock_row(paddy_stock_id)["available_qty"]) == 500.0)
+
+    def _shelf_order(quantity=200):
+        """Seed a fresh godown shelf order (hub model) and return its order dict.
+        Born CONFIRMED (shelf stock is verified at intake, so it skips per-order
+        inspection + buyer approval). Used by downstream sections that previously
+        seeded a farmer-direct buy-now/offer order."""
+        _rr = client.post(f"/api/stock/{paddy_stock_id}/buy", headers=hdr(buyer),
+                          json={"quantity": quantity})
+        return _rr.json()["order"]
+
+    def _shelf_paid(quantity=200, route_km=40):
+        """Seed a shelf order and drive it to PAID (confirm-quote + pay). Returns id."""
+        _oid = _shelf_order(quantity)["id"]
+        client.post(f"/api/orders/{_oid}/confirm-quote", headers=hdr(buyer),
+                    json={"route_km": route_km})
+        client.post(f"/api/orders/{_oid}/pay", headers=hdr(buyer))
+        return _oid
+
+    def _shelf_delivered(quantity=200, route_km=40):
+        """Seed a shelf order and drive it through pay -> pack -> ship -> delivered.
+        Returns the order id at delivered_pending_acceptance."""
+        _oid = _shelf_paid(quantity, route_km)
+        client.post(f"/api/orders/{_oid}/packing-complete", headers=hdr(agent), json={})
+        client.post(f"/api/orders/{_oid}/assign-courier", headers=hdr(buyer),
+                    json={"courier_id": carrier_id})
+        for _ev in ("picked_up", "in_transit", "out_for_delivery", "delivered"):
+            client.post(f"/api/orders/{_oid}/shipment/event", headers=hdr(transport),
+                        json={"event": _ev})
+        return _oid
+
+    print("\n== Quote, payment ==")
     r = client.post(f"/api/orders/{order_id}/confirm-quote", headers=hdr(buyer),
                     json={"route_km": 40})
     oj = r.json()
@@ -538,8 +387,6 @@ def run():
     # product = 24 * 500 = 12000; transport = max(300, 500*0.8 + 40*12 + 150)=max(300,1030)=1030
     check("product value 12000.00", q["product_value"] == "12000.00")
     check("transport 1030.00", q["transport_charge"] == "1030.00")
-    # Approved tariff: buyer pays logistics + a 3% service fee; GST 18% on platform
-    # services (produce transport exempt); platform takes a 0.7% seller commission.
     # Volume ladder is live (sample tiers): 500 kg hits the 12% tier, so product
     # 12000 is discounted to a net 10560 and every downstream amount follows.
     check("volume ladder applies the 12% tier at 500 kg",
@@ -547,13 +394,14 @@ def run():
           and q["net_product_value"] == "10560.00")
     # Fees compute on the NET (discounted) product value.
     check("buyer service fee 3% of net = 316.80", q["service_fee"] == "316.80")
-    check("seller commission 0.7% of net = 73.92", q["seller_commission"] == "73.92")
-    # GST 18% on inspection 300 + packing 500 + service fee 316.80 = 1116.80 -> 201.02
-    check("GST 18% on services = 201.02", q["tax"] == "201.02")
-    # buyer_total = 10560 (net) + 500 + 300 + 1030 + 201.02 (GST) + 316.80 (service fee) = 12907.82
-    check("buyer total 12907.82", q["buyer_total"] == "12907.82")
-    # seller receives 10560 net - 73.92 commission = 10486.08
-    check("seller payable 10486.08", q["seller_payable"] == "10486.08")
+    # Hub shelf stock is verified once at intake, so a shelf order carries NO
+    # per-order inspection fee (and the GST base + total drop accordingly).
+    check("shelf order carries no inspection fee",
+          str(q.get("inspection_fee", "0.00")) in ("0.00", "0", "0.000"))
+    # GST 18% on packing 500 + service fee 316.80 = 816.80 -> 147.02
+    check("GST 18% on services = 147.02", q["tax"] == "147.02")
+    # buyer_total = 10560 (net) + 500 (packing) + 1030 (transport) + 147.02 (GST) + 316.80 (service) = 12553.82
+    check("buyer total 12553.82", q["buyer_total"] == "12553.82")
     check("explicit route_km recorded as override", q.get("route_km_source") == "override")
 
     print("\n== Logistics / distance routing ==")
@@ -603,11 +451,20 @@ def run():
     print("\n== Ledger integrity ==")
     acct = client.get("/api/admin/ledger/accounts", headers=hdr(superadmin)).json()
     check("ledger balanced after payment", acct["balanced"] is True)
-    # Seller proceeds net of the volume discount and the 0.7% commission (10560 - 73.92).
-    check("seller_payable credited 10486.08", acct["accounts"].get("seller_payable") == "10486.08")
-    # Platform earns the 0.7% commission (73.92) + the 3% service fee (316.80) = 390.72.
-    check("platform_revenue = commission + service fee = 390.72",
-          acct["accounts"].get("platform_revenue") == "390.72")
+    from app.core.database import SessionLocal as _SL0
+    from app.core.money import money as _money0
+    from app.services import ledger as _ledger0
+    _db0 = _SL0()
+    try:
+        def _ob(a):
+            return _ledger0.account_balance(_db0, a, order_id=order_id)
+        # Platform-owned shelf sale: revenue recognised at the net product value
+        # (10560); the farmer was already paid at intake, so no seller payable.
+        check("shelf sale credits platform_sales_revenue = net 10560",
+              _ob("platform_sales_revenue") == _money0("10560.00"))
+        check("shelf sale accrues no seller payable", _ob("seller_payable") == _money0(0))
+    finally:
+        _db0.close()
 
     print("\n== Packing, shipment, delivery, settlement ==")
     r = client.post(f"/api/orders/{order_id}/packing-complete", headers=hdr(agent),
@@ -620,11 +477,8 @@ def run():
           client.get(f"/api/orders/{order_id}", headers=hdr(buyer)).json()["packing_video"]
           == "sample/packing-clip.mp4")
 
-    # Verified Lot Certificate: observed/measured separated, lab-testing disclaimer.
-    cert = client.get(f"/api/orders/{order_id}/certificate", headers=hdr(buyer)).json()
-    check("certificate issued for order", cert["certificate_id"].startswith("ASVL-"))
-    check("certificate records measured net weight", cert["measured"]["net_qty_kg"] is not None)
-    check("certificate discloses what was not tested", "laboratory" in cert["not_tested_note"].lower())
+    # (Per-order Verified Lot Certificate dropped: it requires a passed per-order
+    #  inspection, which shelf orders never have — verification happens at intake.)
 
     # Transport couriers: onboard, KYC-gate, assign to the shipment.
     r = client.post("/api/carriers", headers=hdr(superadmin), json={
@@ -745,13 +599,24 @@ def run():
     r = client.post(f"/api/orders/{order_id}/acceptance", headers=hdr(buyer))
     check("buyer accepts delivery -> settled", r.json()["status"] == "settled")
 
-    relisting = client.get(f"/api/listings/{listing['id']}").json()
-    check("reserved released, 500 kg sold", relisting["sold_qty"] == "500.000"
-          and relisting["reserved_qty"] == "0.000")
+    from app.models.hub import StockItem as _StockItem0
+    _db1 = _SL0()
+    try:
+        _si1 = _db1.get(_StockItem0, paddy_stock_id)
+        check("shelf stock relieved: 500 kg moved reserved -> sold",
+              float(_si1.sold_qty) == 500.0 and float(_si1.reserved_qty) == 0.0)
+        def _ob1(a):
+            return _ledger0.account_balance(_db1, a, order_id=order_id)
+        # COGS relieved from godown inventory at avg cost 22.50 * 500 = 11250.
+        check("settlement posts COGS 11250 against godown inventory",
+              _ob1("cogs") == _money0("-11250.00")
+              and _ob1("godown_inventory") == _money0("11250.00"))
+        check("still no seller payable after settlement", _ob1("seller_payable") == _money0(0))
+    finally:
+        _db1.close()
 
     acct = client.get("/api/admin/ledger/accounts", headers=hdr(superadmin)).json()
     check("ledger still balanced after settlement", acct["balanced"] is True)
-    check("seller_payable cleared to 0", acct["accounts"].get("seller_payable") == "0.00")
 
     print("\n== Transport earnings + payout (delivery partner) ==")
     te = client.get("/api/transport/earnings", headers=hdr(transport)).json()
@@ -762,10 +627,10 @@ def run():
     check("transport earnings CSV served",
           client.get("/api/transport/earnings.csv", headers=hdr(transport)).status_code == 200)
 
-    print("\n== Ratings & reviews + earnings ==")
+    print("\n== Ratings & reviews ==")
     r = client.post("/api/reviews", headers=hdr(buyer), json={
         "order_id": order_id, "subject_type": "farmer", "rating": 5, "comment": "Great quality, clean grain."})
-    check("buyer reviews farmer", r.status_code == 201 and r.json()["rating"] == 5)
+    check("buyer reviews the order's seller", r.status_code == 201 and r.json()["rating"] == 5)
     r = client.post("/api/reviews", headers=hdr(buyer), json={
         "order_id": order_id, "subject_type": "courier", "rating": 4, "comment": "On time."})
     check("buyer reviews courier", r.status_code == 201)
@@ -773,55 +638,28 @@ def run():
     r = client.post("/api/reviews", headers=hdr(agent), json={
         "order_id": order_id, "subject_type": "farmer", "rating": 1})
     check("non-buyer cannot review", r.status_code == 403)
-    # Seller rating appears on their listings.
-    lst = client.get(f"/api/listings/{listing['id']}").json()
-    check("seller rating shows on listing", lst["seller_rating"] == 5.0 and lst["seller_rating_count"] >= 1)
-    # Buyer-trust: rating surfaces where a buyer browses/decides, not just on the raw listing.
-    pcards = client.get("/api/listings/products").json()
-    pcard = next((p for p in pcards if p["commodity_id"] == paddy["id"]), None)
-    check("product card carries seller rating", pcard is not None
-          and pcard.get("seller_rating") is not None and pcard["seller_rating_count"] >= 1)
-    # Buyers can rank + filter the marketplace grid by seller rating.
-    rated_sorted = client.get("/api/listings/products", params={"sort": "rating"}).json()
-    rvals = [p["seller_rating"] for p in rated_sorted if p["seller_rating"] is not None]
-    check("rating sort returns highest-rated first", rvals == sorted(rvals, reverse=True))
-    check("rating sort puts unrated products last",
-          all(p["seller_rating"] is not None for p in rated_sorted[:len(rvals)]))
-    hi = client.get("/api/listings/products", params={"min_rating": 4}).json()
-    check("min_rating filter keeps only 4-star-plus products",
-          all((p["seller_rating"] or 0) >= 4 for p in hi) and any(p["commodity_id"] == paddy["id"] for p in hi))
-    prod2 = client.get(f"/api/listings/products/{paddy['id']}").json()
-    check("product detail exposes aggregate seller rating",
-          prod2.get("seller_rating") is not None and prod2["seller_rating_count"] >= 1)
-    check("product detail offerings carry per-seller rating",
-          any(o.get("seller_rating") == 5.0 for o in prod2["offerings"]))
-    # Review depth: actual comments surface at the decision point, sellers sortable by rating.
-    check("product detail offering carries latest review comment",
-          any((o.get("top_review") or {}).get("comment") for o in prod2["offerings"]))
+    # The written review is publicly retrievable for the reviewed seller.
+    from app.models.order import Order as _Order0
+    _db2 = _SL0()
+    try:
+        _seller_id = _db2.get(_Order0, order_id).seller_id
+    finally:
+        _db2.close()
     rev = client.get("/api/reviews", params={
-        "subject_type": "farmer", "subject_id": lst["seller"]["id"]}).json()
+        "subject_type": "farmer", "subject_id": _seller_id}).json()
     check("public reviews list returns written comments",
-          any(r.get("comment") for r in rev["reviews"]))
-    disc = client.get("/api/listings/discovery").json()
-    check("discovery featured cards expose rating field",
-          all("seller_rating" in p for p in disc["featured"]))
-    check("discovery fresh cards expose rating field",
-          all("seller_rating" in f for f in disc["fresh"]))
-    # Farmer earnings statement.
-    earn = client.get("/api/auth/me/earnings", headers=hdr(farmer)).json()
-    check("earnings statement totals present", float(earn["totals"]["net"]) > 0)
-    check("earnings lists settled order", any(o["order_public_id"] == oj["public_id"] for o in earn["orders"]))
+          any(x.get("comment") for x in rev["reviews"]))
 
     print("\n== Alerting (notifications) ==")
-    notes = client.get("/api/auth/notifications", headers=hdr(farmer)).json()
+    # The order's seller (the godown's lead agent) is alerted on payment + settlement.
+    notes = client.get("/api/auth/notifications", headers=hdr(agent)).json()
     titles = " ".join(n["title"] for n in notes)
-    check("seller alerted on new offer", "New offer received" in titles)
     check("seller alerted on payment", "Payment received" in titles)
     check("seller alerted on settlement", "paid" in titles.lower())
     unread = sum(1 for n in notes if not n["read_at"])
-    check("farmer has unread alerts", unread > 0)
-    client.post("/api/auth/notifications/read", headers=hdr(farmer))
-    notes2 = client.get("/api/auth/notifications", headers=hdr(farmer)).json()
+    check("seller has unread alerts", unread > 0)
+    client.post("/api/auth/notifications/read", headers=hdr(agent))
+    notes2 = client.get("/api/auth/notifications", headers=hdr(agent)).json()
     check("mark-read clears unread", all(n["read_at"] for n in notes2))
 
     print("\n== Onboarding + payment/SMS sandbox ==")
@@ -980,10 +818,15 @@ def run():
           _h.headers.get("referrer-policy") == "no-referrer")
 
     print("\n== Reorder + admin KYC queue ==")
+    # Reorder re-buys the same commodity from the cheapest active shelf item and
+    # opens a fresh CONFIRMED order (no negotiation in the hub model).
     r = client.post(f"/api/orders/{order_id}/reorder", headers=hdr(buyer))
-    check("buyer reorders -> new offer", r.json().get("reorderable") is True and r.json().get("offer_id"))
-    myoffers = client.get("/api/offers", headers=hdr(buyer)).json()
-    check("reorder offer appears in buyer's offers", any(o["id"] == r.json()["offer_id"] for o in myoffers))
+    rj = r.json()
+    check("buyer reorders -> fresh shelf order",
+          rj.get("reorderable") is True and rj.get("order_id"))
+    reordered = client.get(f"/api/orders/{rj['order_id']}", headers=hdr(buyer))
+    check("reordered order is retrievable + confirmed",
+          reordered.status_code == 200 and reordered.json()["status"] == "confirmed")
 
     # Re-submit an ID proof so the reviewer queue can surface it for review.
     client.post("/api/auth/me/id-proof", headers=hdr(newf),
@@ -1063,92 +906,20 @@ def run():
     oj = client.get(f"/api/orders/{order_id}", headers=hdr(buyer)).json()
     check("settled order kept rule version 1", oj["quote"]["rule_version"] == 1)
 
-    print("\n== RFQ-initiated negotiation (buyer posts, seller offers in) ==")
-    r = client.post("/api/rfqs", headers=hdr(buyer), json={
-        "commodity_id": paddy["id"], "grade_spec_id": grade_id,
-        "requested_qty": 200, "target_price": 23, "destination_mandal_id": mandal_id,
-    })
-    check("buyer creates RFQ", r.status_code == 201)
-    # Single login: a farmer shops too — they can post a buyer RFQ with the same account.
-    rf = client.post("/api/rfqs", headers=hdr(farmer), json={
-        "commodity_id": paddy["id"], "grade_spec_id": grade_id,
-        "requested_qty": 50, "target_price": 24, "destination_mandal_id": mandal_id,
-    })
-    check("farmer can post a buyer RFQ (one login, sells + buys)", rf.status_code == 201)
-    rfq = r.json()
-    check("RFQ starts open", rfq["status"] == "open")
-
-    # Seller browses open RFQs and offers in.
-    open_rfqs = client.get("/api/rfqs", params={"commodity_id": paddy["id"]}).json()
-    check("RFQ appears in seller search", any(x["id"] == rfq["id"] for x in open_rfqs))
-
-    # A buyer cannot offer into an RFQ (seller-only endpoint).
-    r = client.post(f"/api/rfqs/{rfq['id']}/offers", headers=hdr(buyer),
-                    json={"price_per_unit": 24, "quantity": 200})
-    check("buyer blocked from offering into RFQ", r.status_code == 403)
-
-    r = client.post(f"/api/rfqs/{rfq['id']}/offers", headers=hdr(farmer),
-                    json={"price_per_unit": 24, "quantity": 200})
-    check("seller offers into RFQ", r.status_code == 201)
-    rfq_offer = r.json()
-    check("RFQ offer proposed by seller", rfq_offer["versions"][0]["proposer_role"] == "seller")
-
-    # Seller cannot accept their own proposal; buyer accepts.
-    r = client.post(f"/api/offers/{rfq_offer['id']}/accept", headers=hdr(farmer))
-    check("seller cannot accept own RFQ offer", r.status_code == 409)
-    r = client.post(f"/api/offers/{rfq_offer['id']}/accept", headers=hdr(buyer))
-    check("buyer accepts RFQ offer", r.status_code == 200)
+    print("\n== Second shelf order (lifecycle + bag tracking + disputes) ==")
+    # The legacy RFQ-negotiation flow (buyer posts an RFQ, farmers offer in) is gone
+    # in the hub model: buyers purchase ready, intake-verified shelf stock, they do
+    # not solicit farmers. We seed a SECOND storefront purchase from the same shelf
+    # item and drive it only to PAID, so the downstream sections (bag tracking,
+    # support tickets, disputes, refunds) have a live, unsettled order to act on.
+    r = client.post(f"/api/stock/{paddy_stock_id}/buy", headers=hdr(buyer), json={"quantity": 200})
+    check("buyer buys a second 200 kg shelf order -> CONFIRMED",
+          r.status_code == 201 and r.json()["order"]["status"] == "confirmed")
     rfq_order = r.json()["order"]
     rfq_order_id = rfq_order["id"]
-    check("RFQ order has commodity snapshot", rfq_order["accepted_terms"]["commodity_id"] == paddy["id"])
-
-    rfq_now = client.get(f"/api/rfqs/{rfq['id']}").json()
-    check("RFQ marked matched after accept", rfq_now["status"] == "matched")
-
-    # --- Enhanced RFQ: price range, source areas, comment thread, escalation ---
-    er = client.post("/api/rfqs", headers=hdr(buyer), json={
-        "commodity_id": paddy["id"], "requested_qty": 100,
-        "price_min": 20, "price_max": 26, "source_mandal_ids": [mandal_id],
-        "needed_by": "2027-01-15", "note": "Need clean, dry paddy."})
-    check("RFQ accepts a price range + source areas + needed-by date",
-          er.status_code == 201 and er.json()["price_min"] == "20.00"
-          and er.json()["price_max"] == "26.00" and er.json()["source_mandal_ids"] == [mandal_id]
-          and er.json()["needed_by"] == "2027-01-15")
-    erid = er.json()["id"]
-    thread = client.get(f"/api/rfqs/{erid}/comments", headers=hdr(buyer)).json()
-    check("request thread has a system entry + the buyer's note",
-          any(c["is_system"] for c in thread) and any(c["body"] == "Need clean, dry paddy." for c in thread))
-    check("farmer can comment on a request",
-          client.post(f"/api/rfqs/{erid}/comments", headers=hdr(farmer),
-                      json={"body": "I can supply 100 kg."}).status_code == 201)
-    client.post(f"/api/rfqs/{erid}/offers", headers=hdr(farmer),
-                json={"price_per_unit": 24, "quantity": 100})
-    thread2 = client.get(f"/api/rfqs/{erid}/comments", headers=hdr(farmer)).json()
-    check("an offer is recorded on the request thread",
-          any(c["is_system"] and "offered" in c["body"] for c in thread2))
-    other = login(client, "919000000091", role="buyer_business", name="Other Biz")
-    check("a non-participant buyer cannot read another's request thread",
-          client.get(f"/api/rfqs/{erid}/comments", headers=hdr(other)).status_code == 403)
-    # Escalation: backdate an untouched request, then run the scheduler job.
-    esc = client.post("/api/rfqs", headers=hdr(buyer), json={
-        "commodity_id": paddy["id"], "requested_qty": 30, "source_mandal_ids": [mandal_id]}).json()
-    from datetime import datetime as _dt
-    from datetime import timedelta as _td
-    from datetime import timezone as _tz
-
-    from app.core.database import SessionLocal
-    from app.models.marketplace import RFQ as _RFQ
-    from app.services.scheduler import escalate_stale_rfqs
-    _db = SessionLocal()
-    try:
-        _db.get(_RFQ, esc["id"]).created_at = _dt.now(_tz.utc) - _td(hours=48)
-        _db.commit()
-        n_esc = escalate_stale_rfqs(_db)
-    finally:
-        _db.close()
-    check("a stale request escalates to agents", n_esc >= 1)
-    check("the escalated request is flagged",
-          client.get(f"/api/rfqs/{esc['id']}").json()["escalated"] is True)
+    check("second shelf order snapshots commodity + qty",
+          rfq_order["accepted_terms"]["commodity_id"] == paddy["id"]
+          and float(rfq_order["accepted_terms"]["quantity"]) == 200.0)
 
     # --- Barcode bag tracking: generate, scan through stages, validate, track ---
     bags = client.post(f"/api/orders/{rfq_order_id}/bags", headers=hdr(agent),
@@ -1215,23 +986,20 @@ def run():
           me2["farmer"]["farm_size"] == "5.00" and (me2.get("aadhaar_masked") or "").endswith("7777")
           and me2["district"] == "Guntur")
 
-    # The RFQ-based order (no listing) still runs the full lifecycle & prices.
-    client.post(f"/api/orders/{rfq_order_id}/assign-inspection", headers=hdr(manager), json={"agent_id": 3})
-    client.post(f"/api/agent/orders/{rfq_order_id}/inspection", headers=hdr(agent),
-                json={"gross_weight": 200, "tare_weight": 0, "outcome": "pass"})
-    client.post(f"/api/orders/{rfq_order_id}/buyer-approve", headers=hdr(buyer))
-    # Checkout with a saved delivery address: the server resolves the destination
-    # mandal from it and persists the street line for the courier. No route_km ->
-    # the server computes distance from mandal coordinates.
+    # The second shelf order runs the full lifecycle & prices. Shelf stock skips
+    # field inspection and buyer approval (verified at intake), so it goes straight
+    # from CONFIRMED to checkout. Checkout with a saved delivery address: the server
+    # resolves the destination mandal from it and persists the street line for the
+    # courier. No route_km -> the server computes distance from mandal coordinates.
     chk_addr = client.post("/api/auth/addresses", headers=hdr(buyer),
                            json={"label": "Shop", "mandal_id": mandal_id,
                                  "address_line": "12-3-45 Market Rd"}).json()
     r = client.post(f"/api/orders/{rfq_order_id}/confirm-quote", headers=hdr(buyer),
                     json={"address_id": chk_addr["id"]})
     rq = r.json()["quote"]
-    check("RFQ order prices without a listing", r.json()["status"] == "payment_pending"
+    check("second shelf order prices its product value", r.json()["status"] == "payment_pending"
           and rq["product_value"] == "4800.00")  # 24 * 200
-    check("RFQ route_km auto-computed", rq.get("route_km_source") in ("haversine", "default"))
+    check("shelf order route_km auto-computed", rq.get("route_km_source") in ("haversine", "default"))
     terms_after = r.json()["accepted_terms"]
     check("checkout persists delivery destination from saved address",
           terms_after.get("destination_mandal_id") == mandal_id
@@ -1241,7 +1009,7 @@ def run():
           trk.get("to_address_line") == "12-3-45 Market Rd" and trk.get("to_label") == "Shop")
     r = client.post(f"/api/orders/{rfq_order_id}/pay",
                     headers={**hdr(buyer), "Idempotency-Key": "rfq-pay-1"})
-    check("RFQ order paid", r.json()["status"] == "paid")
+    check("second shelf order paid", r.json()["status"] == "paid")
 
     acct = client.get("/api/admin/ledger/accounts", headers=hdr(superadmin)).json()
     check("ledger balanced across both orders", acct["balanced"] is True)
@@ -1401,6 +1169,21 @@ def run():
     print("\n== Field-leader targets ==")
     from datetime import date as _date, timedelta as _td  # noqa: E402
     agent_id = client.get("/api/auth/me", headers=hdr(agent)).json()["id"]
+    # The team console tracks each field agent's quality-verification work via
+    # Inspection records. In the hub model an agent verifies produce at godown
+    # intake; seed two passed verification records for this agent so the targets,
+    # leaderboard and ops-scorecard metrics below have real data to count.
+    from app.core.database import SessionLocal as _SLi
+    from app.models.order import Inspection as _Insp
+    _dbi = _SLi()
+    try:
+        for _n in range(2):
+            _dbi.add(_Insp(order_id=order_id, agent_id=agent_id, declared_qty=200,
+                           gross_weight=200, tare_weight=0, net_qty=200, outcome="pass",
+                           client_draft_id=f"smoke-intake-verify-{_n}"))
+        _dbi.commit()
+    finally:
+        _dbi.close()
     start = (_date.today() - _td(days=1)).isoformat()
     end = (_date.today() + _td(days=1)).isoformat()
     r = client.post("/api/team/targets", headers=hdr(manager), json={
@@ -1562,30 +1345,10 @@ def run():
         _cfg.fraud_dispute_count = _orig_dc
     check("risk-flags is staff-only (buyer forbidden)",
           client.get("/api/admin/risk-flags", headers=hdr(buyer)).status_code == 403)
-    # Reused-image rule: the same uploaded photo attached to two published listings
-    # is flagged (the crop-triage duplicate signal surfaced in the risk panel).
-    shared_img = client.post("/api/media/upload", headers=hdr(farmer),
-                             files=[("file", ("crop.png", b"\x89PNG\r\n\x1a\n" + b"\x07" * 64,
-                                              "image/png"))]).json()["object_key"]
-
-    def _open_listing_with(price):
-        lid = client.post("/api/listings", headers=hdr(farmer), json={
-            "commodity_id": paddy["id"], "grade_spec_id": grade_id, "total_qty": 50,
-            "min_order_qty": 1, "asking_price": price, "mandal_id": mandal_id,
-            "harvest_year": 2026}).json()["id"]
-        client.post(f"/api/listings/{lid}/media", headers=hdr(farmer),
-                    json={"object_key": shared_img, "media_type": "image"})
-        for n in range(2):  # publish needs 3 images; two sample fillers
-            client.post(f"/api/listings/{lid}/media", headers=hdr(farmer),
-                        json={"object_key": f"sample/reuse-{lid}-{n}.svg", "media_type": "image"})
-        client.post(f"/api/listings/{lid}/publish", headers=hdr(farmer))
-        return lid
-
-    _open_listing_with(20)
-    _open_listing_with(21)
-    rf3 = client.get("/api/admin/risk-flags", headers=hdr(superadmin)).json()
-    check("reused-image rule flags listings sharing a photo",
-          sum(1 for f in rf3["flags"] if f["type"] == "reused_image") >= 2)
+    # DROPPED: reused-image / unverified-high-value / price-outlier rules were
+    # farmer-listing signals (same photo on two published listings, etc). Listings
+    # are gone in the hub model — stock is agent-curated and verified at intake —
+    # so there is no listing surface for those rules to score.
 
     print("\n== Web-push subscription registry (gated on VAPID) ==")
     vk = client.get("/api/push/vapid-key").json()
@@ -1639,9 +1402,11 @@ def run():
     r = client.get(f"/api/orders/{order_id}/invoice.pdf", headers=hdr(buyer))
     check("invoice PDF served to buyer", r.status_code == 200 and r.headers.get("content-type") == "application/pdf")
     check("invoice is a real PDF", r.content[:4] == b"%PDF")
+    # A shelf order's "seller" is the godown's lead agent (the platform owns the
+    # goods and the agent fulfils), so the agent — not a farmer — can fetch it.
+    r = client.get(f"/api/orders/{order_id}/invoice.pdf", headers=hdr(agent))
+    check("seller (hub agent) can fetch invoice", r.status_code == 200)
     r = client.get(f"/api/orders/{order_id}/invoice.pdf", headers=hdr(farmer))
-    check("seller can fetch invoice", r.status_code == 200)
-    r = client.get(f"/api/orders/{order_id}/invoice.pdf", headers=hdr(transport))
     check("non-party cannot fetch invoice", r.status_code == 403)
     # "Buyer sees another buyer's data" (Critical) — a second, unrelated buyer must
     # be denied this order's detail AND its invoice.
@@ -1699,51 +1464,13 @@ def run():
     r = client.post("/api/admin/payouts/run", headers=hdr(agent), json={})
     check("non-finance cannot run payouts", r.status_code in (401, 403))
 
-    print("\n== Marketplace search + sort ==")
-    allp = client.get("/api/listings/products").json()
-    check("products list non-empty", len(allp) >= 1)
-    check("product card carries an image", all("image" in p for p in allp))
-    srch = client.get("/api/listings/products", params={"q": "paddy"}).json()
-    check("search narrows the catalog", len(srch) < len(allp) and len(srch) >= 1)
-    check("search matches the term", all("paddy" in p["commodity"].lower() for p in srch))
-    asc = client.get("/api/listings/products", params={"sort": "price_asc"}).json()
-    priced = [p["price_min"] for p in asc if p["price_min"] is not None]
-    check("price_asc sorted ascending", priced == sorted(priced))
-    desc = client.get("/api/listings/products", params={"sort": "price_desc"}).json()
-    priced_d = [p["price_max"] for p in desc if p["price_max"] is not None]
-    check("price_desc sorted descending", priced_d == sorted(priced_d, reverse=True))
-    # Mandi anchor on buyer product cards: a priced commodity shows the mandi modal
-    # per kg and how the listing price compares.
-    paddy_card = next((p for p in allp if p["commodity"].lower() == "paddy"), None)
-    check("product card carries a mandi anchor",
-          paddy_card is not None and paddy_card.get("mandi") is not None
-          and float(paddy_card["mandi"]["modal_per_kg"]) == 22.5
-          and "delta_pct" in paddy_card["mandi"] and paddy_card["mandi"]["basis"] == "national")
-
-    print("\n== Buyer home / discovery ==")
-    disc = client.get("/api/listings/discovery").json()
-    check("discovery returns the curated sections",
-          all(k in disc for k in ("featured", "fresh", "categories", "near_you", "stats")))
-    check("discovery featured non-empty with images",
-          len(disc["featured"]) >= 1 and all(p.get("image") for p in disc["featured"]))
-    check("discovery featured items have live stock",
-          all(p["offering_count"] >= 1 for p in disc["featured"]))
-    check("discovery categories carry offering counts",
-          len(disc["categories"]) >= 1 and all(c["offering_count"] >= 1 for c in disc["categories"]))
-    check("discovery fresh items link to a listing + price",
-          all("listing_id" in f and "price" in f for f in disc["fresh"]))
-    check("discovery stats count live products/farmers",
-          disc["stats"]["live_products"] >= 1 and disc["stats"]["farmers"] >= 1)
-    check("discovery near_you is None without a location", disc["near_you"] is None)
-    # Near-you scoped to the district of a real paddy listing's mandal.
-    some = client.get("/api/listings", params={"commodity_id": paddy["id"]}).json()
-    mid = next((l["mandal_id"] for l in some if l.get("mandal_id")), None)
-    check("a published listing has a mandal to localise by", mid is not None)
-    near = client.get("/api/listings/discovery", params={"mandal_id": mid}).json()
-    check("near_you populated for a known mandal",
-          near["near_you"] is not None and near["near_you"]["mandal_id"] == mid)
-    check("near_you reports the district + local produce",
-          "district" in near["near_you"] and len(near["near_you"]["products"]) >= 1)
+    # DROPPED: "Marketplace search + sort" and "Buyer home / discovery" exercised
+    # the farmer-listing catalog (/api/listings/products + /api/listings/discovery:
+    # product cards, q-search, price sort, mandi anchor, curated featured/fresh/
+    # near-you sections). The hub model has no public listing catalog — buyers browse
+    # agent-curated godown shelf stock. The equivalent buyer discovery (nearest-first,
+    # radius widening, out-of-stock exclusion, no mandi leak) is covered by the v2
+    # "Shelf discovery" and "Buyer sees the shelf storefront" sections below.
 
     print("\n== Admin user management ==")
     login(client, "919000000044", role="buyer_household", name="Temp Buyer")  # throwaway target
@@ -1773,19 +1500,21 @@ def run():
     prefs = client.get("/api/auth/notification-preferences", headers=hdr(farmer)).json()
     check("prefs list muteable categories", len(prefs["categories"]) >= 5
           and all(c["muted"] is False for c in prefs["categories"]))
-    # Mute 'requests' -> a matching paddy RFQ should no longer alert the farmer.
-    r = client.put("/api/auth/notification-preferences", headers=hdr(farmer), json={"muted": ["requests"]})
-    check("farmer mutes buyer-request alerts",
-          any(c["key"] == "requests" and c["muted"] for c in r.json()["categories"]))
+    # Mute 'announcements' -> a platform broadcast should no longer alert the farmer.
+    # (The legacy 'requests' category was driven by buyer RFQs, which are gone in the
+    # hub model; 'announcements' is the live muteable proactive trigger.)
+    r = client.put("/api/auth/notification-preferences", headers=hdr(farmer), json={"muted": ["announcements"]})
+    check("farmer mutes announcement alerts",
+          any(c["key"] == "announcements" and c["muted"] for c in r.json()["categories"]))
     before = fcount()
-    client.post("/api/rfqs", headers=hdr(buyer),
-                json={"commodity_id": paddy["id"], "requested_qty": 300, "target_price": 24})
+    client.post("/api/admin/broadcast", headers=hdr(superadmin),
+                json={"title": "Muted farmer note", "body": "x", "audience": "farmers"})
     check("muted category suppresses the alert", fcount() == before)
     # Unmute -> alerts resume.
     client.put("/api/auth/notification-preferences", headers=hdr(farmer), json={"muted": []})
     before = fcount()
-    client.post("/api/rfqs", headers=hdr(buyer),
-                json={"commodity_id": paddy["id"], "requested_qty": 300, "target_price": 24})
+    client.post("/api/admin/broadcast", headers=hdr(superadmin),
+                json={"title": "Unmuted farmer note", "body": "x", "audience": "farmers"})
     check("unmuting restores the alert", fcount() > before)
     # Unknown keys are ignored.
     r = client.put("/api/auth/notification-preferences", headers=hdr(farmer), json={"muted": ["bogus", "offers"]})
@@ -1802,24 +1531,24 @@ def run():
     client.put("/api/auth/notification-preferences", headers=hdr(buyer), json={"muted": []})
 
     print("\n== Daily digest (batched proactive alerts) ==")
-    # Put 'requests' on daily digest for the farmer.
-    dr = client.put("/api/auth/notification-preferences", headers=hdr(farmer), json={"digest": ["requests"]})
+    # Put 'announcements' on daily digest for the farmer.
+    dr = client.put("/api/auth/notification-preferences", headers=hdr(farmer), json={"digest": ["announcements"]})
     check("category can be set to digest mode",
-          any(c["key"] == "requests" and c["mode"] == "digest" for c in dr.json()["categories"]))
+          any(c["key"] == "announcements" and c["mode"] == "digest" for c in dr.json()["categories"]))
     def unread_count():
         cards = client.get("/api/dashboard", headers=hdr(farmer)).json()["cards"]
         return next(c["value"] for c in cards if c["label"] == "Unread alerts")
     feed_before = fcount()
     dash_before = unread_count()
-    # A matching paddy RFQ now routes to the digest, not the instant bell.
-    client.post("/api/rfqs", headers=hdr(buyer),
-                json={"commodity_id": paddy["id"], "requested_qty": 250, "target_price": 24})
+    # A platform broadcast now routes to the digest, not the instant bell.
+    client.post("/api/admin/broadcast", headers=hdr(superadmin),
+                json={"title": "Digest farmer note", "body": "x", "audience": "farmers"})
     check("digest alert stays out of the instant feed", fcount() == feed_before)
     check("digest alert does not bump the bell count", unread_count() == dash_before)
     dg = client.get("/api/auth/notifications/digest", headers=hdr(farmer)).json()
     check("digest rolls up the batched alert",
-          dg["total"] >= 1 and any(g["category"] == "requests" and g["count"] >= 1 for g in dg["groups"]))
-    check("digest reports which categories are batched", "requests" in dg["digest_categories"])
+          dg["total"] >= 1 and any(g["category"] == "announcements" and g["count"] >= 1 for g in dg["groups"]))
+    check("digest reports which categories are batched", "announcements" in dg["digest_categories"])
     # Reading the digest moves those items into the normal history.
     rd = client.post("/api/auth/notifications/digest/read", headers=hdr(farmer)).json()
     check("marking digest read clears the batch", rd["marked"] >= 1)
@@ -1828,9 +1557,9 @@ def run():
     check("digested alert now appears in history", fcount() > feed_before)
     # Mute wins when a category is set to both muted and digest.
     mw = client.put("/api/auth/notification-preferences", headers=hdr(farmer),
-                    json={"muted": ["requests"], "digest": ["requests"]})
+                    json={"muted": ["announcements"], "digest": ["announcements"]})
     check("mute overrides digest for the same category",
-          any(c["key"] == "requests" and c["mode"] == "off" for c in mw.json()["categories"]))
+          any(c["key"] == "announcements" and c["mode"] == "off" for c in mw.json()["categories"]))
     client.put("/api/auth/notification-preferences", headers=hdr(farmer), json={"muted": [], "digest": []})
 
     print("\n== Operations scorecard (agents, couriers, disputes, payouts) ==")
@@ -1920,8 +1649,8 @@ def run():
 
     print("\n== One-tap reorder ==")
     r = client.post(f"/api/orders/{order_id}/reorder", headers=hdr(buyer)).json()
-    check("buyer reorders -> fresh offer on an active listing",
-          r.get("reorderable") is True and r.get("offer_id"))
+    check("buyer reorders -> fresh shelf order from godown stock",
+          r.get("reorderable") is True and r.get("order_id"))
     check("reorder targets the same commodity", r.get("commodity_id") is not None)
     check("non-party cannot reorder someone else's order",
           client.post(f"/api/orders/{order_id}/reorder", headers=hdr(farmer)).status_code in (403, 404))
@@ -2016,40 +1745,21 @@ def run():
     check("ledger still balanced after the edge-case probe",
           client.get("/api/admin/ledger/accounts", headers=hdr(superadmin)).json()["balanced"] is True)
 
-    print("\n== Failed inspection auto-cancels + releases stock ==")
-    resv_before = float(client.get(f"/api/listings/{listing['id']}").json()["reserved_qty"])
-    r = client.post("/api/offers", headers=hdr(buyer), json={
-        "listing_id": listing["id"], "price_per_unit": 24.0, "quantity": 100})
-    fail_offer_id = r.json()["id"]
-    r = client.post(f"/api/offers/{fail_offer_id}/accept", headers=hdr(farmer))
-    fail_order_id = r.json()["order"]["id"]
-    resv_reserved = float(client.get(f"/api/listings/{listing['id']}").json()["reserved_qty"])
-    check("fresh order reserves stock", resv_reserved == resv_before + 100)
-    client.post(f"/api/orders/{fail_order_id}/assign-inspection", headers=hdr(manager),
-                json={"agent_id": 3})
-    r = client.post(f"/api/agent/orders/{fail_order_id}/inspection", headers=hdr(agent),
-                    json={"client_draft_id": "draft-fail-1", "gross_weight": 100, "tare_weight": 0,
-                          "outcome": "fail", "checklist": {"foreign_matter": "high"}})
-    check("failed inspection auto-cancels the order", r.json()["order_status"] == "cancelled")
-    resv_after = float(client.get(f"/api/listings/{listing['id']}").json()["reserved_qty"])
-    check("failed inspection releases the reserved stock back", resv_after == resv_before)
+    # DROPPED: "Failed inspection auto-cancels + releases stock" was a farmer-direct
+    # flow (buyer offers on a listing -> order reserves listing stock -> a failed
+    # per-order field inspection auto-cancels and releases it). The hub model has no
+    # per-order inspection (shelf stock is verified once at intake) and no listings.
+    # Release of a reserved shelf quantity when an order does not complete is covered
+    # by the "Auto-expiry sweeps (stuck reservations)" section below.
 
     print("\n== Buy Now + Cash on Delivery (end to end) ==")
-    bn = client.post("/api/offers/buy-now", headers=hdr(buyer),
-                     json={"listing_id": listing["id"], "quantity": 100})
-    check("buy-now creates a provisional order",
-          bn.status_code == 200 and bn.json()["order"]["status"] == "provisional_agreement")
-    ask_price = client.get(f"/api/listings/{listing['id']}").json()["asking_price"]
-    check("buy-now uses the listing asking price",
-          bn.json()["order"]["accepted_terms"]["price_per_unit"] == ask_price)
-    check("cannot buy-now your own listing",
-          client.post("/api/offers/buy-now", headers=hdr(farmer),
-                      json={"listing_id": listing["id"], "quantity": 100}).status_code == 400)
-    cod_order = bn.json()["order"]["id"]
-    client.post(f"/api/orders/{cod_order}/assign-inspection", headers=hdr(manager), json={"agent_id": 3})
-    client.post(f"/api/agent/orders/{cod_order}/inspection", headers=hdr(agent),
-                json={"client_draft_id": "draft-cod-1", "gross_weight": 100, "tare_weight": 0, "outcome": "pass"})
-    client.post(f"/api/orders/{cod_order}/buyer-approve", headers=hdr(buyer))
+    # Hub model: a direct shelf purchase (born CONFIRMED) checked out as COD.
+    cod = _shelf_order(200)
+    cod_order = cod["id"]
+    check("shelf buy creates a confirmed order", cod["status"] == "confirmed")
+    check("cannot buy stock you manage (agent self-deal blocked)",
+          client.post(f"/api/stock/{paddy_stock_id}/buy", headers=hdr(agent),
+                      json={"quantity": 100}).status_code == 400)
     r = client.post(f"/api/orders/{cod_order}/confirm-quote", headers=hdr(buyer),
                     json={"route_km": 40, "payment_method": "cod"})
     check("checkout records cash-on-delivery", r.json()["quote"]["payment_method"] == "cod")
@@ -2074,15 +1784,7 @@ def run():
     check("ledger balanced after COD settlement", acct["balanced"] is True)
 
     print("\n== Failed delivery -> warehouse hold -> reschedule / pickup ==")
-    fd = client.post("/api/offers/buy-now", headers=hdr(buyer),
-                     json={"listing_id": listing["id"], "quantity": 100})
-    fd_order = fd.json()["order"]["id"]
-    client.post(f"/api/orders/{fd_order}/assign-inspection", headers=hdr(manager), json={"agent_id": 3})
-    client.post(f"/api/agent/orders/{fd_order}/inspection", headers=hdr(agent),
-                json={"client_draft_id": "draft-fd-1", "gross_weight": 100, "tare_weight": 0, "outcome": "pass"})
-    client.post(f"/api/orders/{fd_order}/buyer-approve", headers=hdr(buyer))
-    client.post(f"/api/orders/{fd_order}/confirm-quote", headers=hdr(buyer), json={"route_km": 40})
-    client.post(f"/api/orders/{fd_order}/pay", headers=hdr(buyer))
+    fd_order = _shelf_paid(200)
     client.post(f"/api/orders/{fd_order}/packing-complete", headers=hdr(agent), json={})
     client.post(f"/api/orders/{fd_order}/assign-courier", headers=hdr(buyer), json={"courier_id": carrier_id})
     for ev in ("picked_up", "in_transit", "out_for_delivery"):
@@ -2107,19 +1809,7 @@ def run():
           client.get("/api/admin/ledger/accounts", headers=hdr(superadmin)).json()["balanced"] is True)
 
     print("\n== Return policy: inspect-at-unboxing defect report -> dispute -> refund ==")
-    df = client.post("/api/offers/buy-now", headers=hdr(buyer),
-                     json={"listing_id": listing["id"], "quantity": 100})
-    df_order = df.json()["order"]["id"]
-    client.post(f"/api/orders/{df_order}/assign-inspection", headers=hdr(manager), json={"agent_id": 3})
-    client.post(f"/api/agent/orders/{df_order}/inspection", headers=hdr(agent),
-                json={"client_draft_id": "draft-df-1", "gross_weight": 100, "tare_weight": 0, "outcome": "pass"})
-    client.post(f"/api/orders/{df_order}/buyer-approve", headers=hdr(buyer))
-    client.post(f"/api/orders/{df_order}/confirm-quote", headers=hdr(buyer), json={"route_km": 40})
-    client.post(f"/api/orders/{df_order}/pay", headers=hdr(buyer))
-    client.post(f"/api/orders/{df_order}/packing-complete", headers=hdr(agent), json={})
-    client.post(f"/api/orders/{df_order}/assign-courier", headers=hdr(buyer), json={"courier_id": carrier_id})
-    for ev in ("picked_up", "in_transit", "out_for_delivery", "delivered"):
-        client.post(f"/api/orders/{df_order}/shipment/event", headers=hdr(transport), json={"event": ev})
+    df_order = _shelf_delivered(200)
     oj = client.get(f"/api/orders/{df_order}", headers=hdr(buyer)).json()
     check("delivered order exposes an inspect-at-unboxing return window",
           oj["status"] == "delivered_pending_acceptance"
@@ -2195,19 +1885,7 @@ def run():
           client.get("/api/admin/ledger/accounts", headers=hdr(superadmin)).json()["balanced"] is True)
 
     print("\n== Return policy: auto-accept + settle after the inspection window elapses ==")
-    aa = client.post("/api/offers/buy-now", headers=hdr(buyer),
-                     json={"listing_id": listing["id"], "quantity": 100})
-    aa_order = aa.json()["order"]["id"]
-    client.post(f"/api/orders/{aa_order}/assign-inspection", headers=hdr(manager), json={"agent_id": 3})
-    client.post(f"/api/agent/orders/{aa_order}/inspection", headers=hdr(agent),
-                json={"client_draft_id": "draft-aa-1", "gross_weight": 100, "tare_weight": 0, "outcome": "pass"})
-    client.post(f"/api/orders/{aa_order}/buyer-approve", headers=hdr(buyer))
-    client.post(f"/api/orders/{aa_order}/confirm-quote", headers=hdr(buyer), json={"route_km": 40})
-    client.post(f"/api/orders/{aa_order}/pay", headers=hdr(buyer))
-    client.post(f"/api/orders/{aa_order}/packing-complete", headers=hdr(agent), json={})
-    client.post(f"/api/orders/{aa_order}/assign-courier", headers=hdr(buyer), json={"courier_id": carrier_id})
-    for ev in ("picked_up", "in_transit", "out_for_delivery", "delivered"):
-        client.post(f"/api/orders/{aa_order}/shipment/event", headers=hdr(transport), json={"event": ev})
+    aa_order = _shelf_delivered(200)
     # Inside the window, the scheduler must NOT auto-accept.
     client.post("/api/admin/scheduler/run", headers=hdr(superadmin))
     oj = client.get(f"/api/orders/{aa_order}", headers=hdr(buyer)).json()
@@ -2261,14 +1939,12 @@ def run():
     _wa.outbox_clear()
     try:
         check("mock provider is enabled", _wa.enabled() is True)
-        bn2 = client.post("/api/offers/buy-now", headers=hdr(buyer),
-                          json={"listing_id": listing["id"], "quantity": 100})
-        check("an order event records a WhatsApp message (mock)",
-              bn2.status_code == 200 and len(_wa.outbox()) >= 1)
+        _shelf_order(200)  # a shelf purchase -> order-lifecycle notifications
+        check("an order event records a WhatsApp message (mock)", len(_wa.outbox()) >= 1)
         before = len(_wa.outbox())
-        client.post("/api/offers", headers=hdr(buyer),
-                    json={"listing_id": listing["id"], "price_per_unit": 20.0, "quantity": 100})
-        check("a proactive offer alert does NOT hit WhatsApp", len(_wa.outbox()) == before)
+        client.post("/api/admin/broadcast", headers=hdr(superadmin),
+                    json={"title": "Mock promo", "body": "Visit the mandi.", "audience": "buyers"})
+        check("a proactive announcement does NOT hit WhatsApp", len(_wa.outbox()) == before)
     finally:
         _st.whatsapp_provider = _prev_provider
 
@@ -2299,41 +1975,25 @@ def run():
     finally:
         _st2.cron_token = ""
 
-    print("\n== Auto-expiry sweeps (stuck reservations, stale listings/RFQs) ==")
+    print("\n== Auto-expiry sweeps (stuck reservations / unpaid orders) ==")
     from datetime import timedelta as _td
 
     from sqlalchemy import select as _sel
 
     from app.core.database import SessionLocal as _SLx
     from app.models.common import utcnow as _utc
-    from app.models.marketplace import RFQ as _RFQ, Listing as _Lst
     from app.models.order import OrderStatusEvent as _OSE
 
-    # Top up the main (already published) listing's stock so the end-of-suite flows
-    # have ample availability regardless of what earlier orders consumed.
-    _db = _SLx()
-    try:
-        _l = _db.get(_Lst, listing["id"])
-        _l.total_qty = float(_l.total_qty) + 10000
-        _db.commit()
-    finally:
-        _db.close()
-    xl = {"id": listing["id"]}
-    lav0 = client.get(f"/api/listings/{xl['id']}").json().get("available_qty")
-
-    # An order that reserves stock but is never paid must be auto-cancelled and the
-    # stock released, so a silent buyer can't lock a farmer's produce forever.
-    ue = client.post("/api/offers/buy-now", headers=hdr(buyer),
-                     json={"listing_id": xl["id"], "quantity": 100}).json()
-    ue_order = ue["order"]["id"]
-    client.post(f"/api/orders/{ue_order}/assign-inspection", headers=hdr(manager), json={"agent_id": 3})
-    client.post(f"/api/agent/orders/{ue_order}/inspection", headers=hdr(agent),
-                json={"client_draft_id": "draft-ue-1", "gross_weight": 100, "tare_weight": 0, "outcome": "pass"})
-    client.post(f"/api/orders/{ue_order}/buyer-approve", headers=hdr(buyer))
+    # A shelf order that reserves stock but is never paid must be auto-cancelled and
+    # the stock released, so a silent buyer can't lock a godown's stock forever.
+    sav0 = float(_stock_row(paddy_stock_id)["available_qty"])
+    ue_order = _shelf_order(200)["id"]
     client.post(f"/api/orders/{ue_order}/confirm-quote", headers=hdr(buyer), json={"route_km": 40})
     oj = client.get(f"/api/orders/{ue_order}", headers=hdr(buyer)).json()
     check("unpaid order sits at payment_pending (holding reserved stock)",
           oj["status"] == "payment_pending")
+    sav1 = float(_stock_row(paddy_stock_id)["available_qty"])
+    check("the unpaid order reserves shelf stock", sav1 == sav0 - 200)
     # Backdate the time it entered payment_pending so the 48h sweep fires now.
     _db = _SLx()
     try:
@@ -2347,25 +2007,11 @@ def run():
     check("scheduler reports expired unpaid orders", sr.get("expired_unpaid_orders", 0) >= 1)
     oj = client.get(f"/api/orders/{ue_order}", headers=hdr(buyer)).json()
     check("unpaid order auto-cancelled by the sweep", oj["status"] == "cancelled")
-    lav1 = client.get(f"/api/listings/{xl['id']}").json().get("available_qty")
-    check("auto-expiry released the reserved stock back to the listing",
-          lav0 is None or lav1 is None or float(lav1) >= float(lav0))
-
-    # A stale open buyer request is swept to EXPIRED.
-    rfq = client.post("/api/rfqs", headers=hdr(buyer), json={
-        "commodity_id": paddy["id"], "requested_qty": 50, "unit": "kg",
-        "price_min": 10, "price_max": 20}).json()
-    _db = _SLx()
-    try:
-        row = _db.get(_RFQ, rfq["id"])
-        row.created_at = _utc() - _td(days=60)
-        _db.commit()
-    finally:
-        _db.close()
-    sr = client.post("/api/admin/scheduler/run", headers=hdr(superadmin)).json()
-    check("scheduler reports expired stale requests", sr.get("expired_rfqs", 0) >= 1)
-    rj = client.get(f"/api/rfqs/{rfq['id']}", headers=hdr(buyer)).json()
-    check("stale request swept to expired", rj["status"] == "expired")
+    sav2 = float(_stock_row(paddy_stock_id)["available_qty"])
+    check("auto-expiry released the reserved stock back to the shelf", sav2 == sav0)
+    # DROPPED: the stale-listing stock top-up and the stale-RFQ expiry sweep. Listings
+    # and buyer RFQs are gone in the hub model; the stuck-reservation sweep above is
+    # the hub-model equivalent of releasing stock a non-completing order had locked.
 
     print("\n== DPDP: data export + account erasure ==")
     erase_tok = login(client, "919870000071", role="buyer_household", name="Erase Me")
@@ -2411,33 +2057,12 @@ def run():
         check("invoice PDF builds with HSN + tax split", isinstance(pdf, (bytes, bytearray)) and len(pdf) > 500)
     finally:
         _db.close()
-    # Gated statutory withholding: with TCS/TDS rates set, a fresh settlement deducts
-    # them from the seller payout and the ledger still balances.
-    from app.core.config import settings as _xp
-    _orig_rates = (_xp.tcs_gst_rate, _xp.tds_194o_rate)
-    _xp.tcs_gst_rate, _xp.tds_194o_rate = 1.0, 1.0
-    try:
-        wo = client.post("/api/offers/buy-now", headers=hdr(buyer),
-                         json={"listing_id": xl["id"], "quantity": 100}).json()["order"]["id"]
-        client.post(f"/api/orders/{wo}/assign-inspection", headers=hdr(manager), json={"agent_id": 3})
-        client.post(f"/api/agent/orders/{wo}/inspection", headers=hdr(agent),
-                    json={"client_draft_id": "draft-wh-1", "gross_weight": 100, "tare_weight": 0, "outcome": "pass"})
-        client.post(f"/api/orders/{wo}/buyer-approve", headers=hdr(buyer))
-        client.post(f"/api/orders/{wo}/confirm-quote", headers=hdr(buyer), json={"route_km": 40})
-        client.post(f"/api/orders/{wo}/pay", headers=hdr(buyer))
-        client.post(f"/api/orders/{wo}/packing-complete", headers=hdr(agent), json={})
-        client.post(f"/api/orders/{wo}/assign-courier", headers=hdr(buyer), json={"courier_id": carrier_id})
-        for ev in ("picked_up", "in_transit", "out_for_delivery", "delivered"):
-            client.post(f"/api/orders/{wo}/shipment/event", headers=hdr(transport), json={"event": ev})
-        client.post(f"/api/orders/{wo}/acceptance", headers=hdr(buyer))
-        oj = client.get(f"/api/orders/{wo}", headers=hdr(buyer)).json()
-        check("order settles with withholding enabled", oj["status"] == "settled")
-        accts = client.get("/api/admin/ledger/accounts", headers=hdr(superadmin)).json()
-        check("ledger balanced with TCS/TDS withholding", accts["balanced"] is True)
-        names = set(accts.get("accounts", {}).keys())
-        check("TCS + TDS payable legs posted", "tcs_payable" in names and "tds_payable" in names)
-    finally:
-        _xp.tcs_gst_rate, _xp.tds_194o_rate = _orig_rates
+    # DROPPED: the gated statutory-withholding sub-flow (TCS §52 + TDS §194-O
+    # deducted from a seller payout at settlement). In the hub model the platform
+    # itself is the seller of shelf stock (it bought the goods from the farmer at
+    # intake), so a shelf sale has NO external seller payout to withhold against —
+    # `order_acceptance` explicitly skips TCS/TDS for shelf orders. With no
+    # farmer-direct orders left, there is no settlement path that posts those legs.
 
     print("\n== Reviews: moderation + seller reliability ==")
     sj = client.get(f"/api/orders/{aa_order}", headers=hdr(buyer)).json()
@@ -2518,27 +2143,12 @@ def run():
           all(e["reference"] != "recon-smoke-bad" for e in open_now))
 
     print("\n== Business trade credit (net terms): grant, pay-later, settle, overdue ==")
-    # A dedicated published listing so these credit orders have their own stock.
-    clr = client.post("/api/listings", headers=hdr(farmer), json={
-        "commodity_id": paddy["id"], "grade_spec_id": grade_id,
-        "total_qty": 1000, "min_order_qty": 100, "asking_price": 25.0,
-        "mandal_id": mandal_id, "harvest_year": 2026, "quality_grade": "A"})
-    credit_listing = clr.json()
-    for _n in range(1, 4):
-        client.post(f"/api/listings/{credit_listing['id']}/media", headers=hdr(farmer),
-                    json={"object_key": f"sample/credit-{_n}.svg", "media_type": "image"})
-    client.post(f"/api/listings/{credit_listing['id']}/publish", headers=hdr(farmer))
-
-    def _credit_order_pending(draft):
-        """Drive a fresh order from this listing to PAYMENT_PENDING (buyer approved)."""
-        bn = client.post("/api/offers/buy-now", headers=hdr(buyer),
-                         json={"listing_id": credit_listing["id"], "quantity": 100})
-        oid = bn.json()["order"]["id"]
-        client.post(f"/api/orders/{oid}/assign-inspection", headers=hdr(manager), json={"agent_id": 3})
-        client.post(f"/api/agent/orders/{oid}/inspection", headers=hdr(agent),
-                    json={"client_draft_id": draft, "gross_weight": 100, "tare_weight": 0, "outcome": "pass"})
-        client.post(f"/api/orders/{oid}/buyer-approve", headers=hdr(buyer))
-        return oid
+    # Credit orders draw from the demo paddy shelf (hub model). The buyer is the
+    # seeded business buyer; a shelf order's "seller" is the godown's lead agent.
+    def _credit_order_pending(draft=None):
+        """A fresh shelf order ready to check out (born CONFIRMED). Shelf stock skips
+        per-order inspection + buyer approval, so the legacy `draft` arg is unused."""
+        return _shelf_order(200)["id"]
 
     # The seeded business buyer has a ₹200000 / net-15 line (no outstanding yet).
     summ = client.get("/api/orders/credit/summary", headers=hdr(buyer)).json()
@@ -2552,7 +2162,7 @@ def run():
                      json={"route_km": 40, "payment_method": "credit"}).json()
     check("checkout records trade credit", cq["quote"]["payment_method"] == "credit")
     ca_total = float(cq["buyer_total"])
-    buyer_id, farmer_id = cq["buyer_id"], cq["seller_id"]
+    buyer_id, nonbiz_id = cq["buyer_id"], cq["seller_id"]
     check("online pay refused on a credit order",
           client.post(f"/api/orders/{ca}/pay", headers=hdr(buyer)).status_code == 409)
     cc = client.post(f"/api/orders/{ca}/credit-confirm", headers=hdr(buyer)).json()
@@ -2585,7 +2195,7 @@ def run():
                       json={"buyer_id": buyer_id, "limit_amount": 50000}).status_code in (401, 403))
     check("credit cannot be granted to a non-business buyer",
           client.post("/api/admin/credit-lines", headers=hdr(superadmin),
-                      json={"buyer_id": farmer_id, "limit_amount": 50000}).status_code == 400)
+                      json={"buyer_id": nonbiz_id, "limit_amount": 50000}).status_code == 400)
     check("an invalid net term is rejected",
           client.post("/api/admin/credit-lines", headers=hdr(superadmin),
                       json={"buyer_id": buyer_id, "limit_amount": 50000, "net_days": 10}).status_code == 400)
@@ -2662,8 +2272,8 @@ def run():
     check("ledger balanced after staff settles the overdue credit", acctF["balanced"] is True)
 
     print("\n== Recurring (standing) orders: set, schedule, pause, resume, cancel ==")
-    # Standing order off the first settled order (buyer owns it; its paddy listing
-    # is still open with stock, so a fired reorder creates an offer).
+    # Standing order off the first settled order (buyer owns it; its paddy commodity
+    # is still on the godown shelf, so a fired reorder places a fresh shelf order).
     rset = client.post(f"/api/orders/{order_id}/recurring", headers=hdr(buyer),
                        json={"interval_days": 7})
     check("buyer sets a standing order (active, next run scheduled)",
@@ -2679,7 +2289,7 @@ def run():
     check("standing order appears in the buyer's list",
           any(r["id"] == rid for r in client.get("/api/orders/recurring", headers=hdr(buyer)).json()))
 
-    # Force it due and run the scheduler: it fires, creates an offer, advances.
+    # Force it due and run the scheduler: it fires, places a shelf order, advances.
     from datetime import timedelta as _td2
     from app.models.order import RecurringOrder as _RO
     _s = SessionLocal()
@@ -2691,7 +2301,7 @@ def run():
     check("scheduler fires a due standing order", sr_r.get("recurring_orders_fired", 0) >= 1)
     after = next(r for r in client.get("/api/orders/recurring", headers=hdr(buyer)).json() if r["id"] == rid)
     check("a fired standing order advances its schedule + records a result",
-          after["last_run_at"] and after["last_result"] and "offer" in after["last_result"]
+          after["last_run_at"] and after["last_result"] and "order" in after["last_result"]
           and after["next_run_at"] > utcnow().isoformat())
 
     # Pause: a paused standing order does not fire even when due.
@@ -2715,22 +2325,16 @@ def run():
           client.post(f"/api/orders/recurring/{rid}", headers=hdr(buyer),
                       json={"status": "cancelled"}).json()["status"] == "cancelled")
     print("\n== Transport-cost pooling (delivery runs) ==")
-    def _paid_order_to(dest_mandal, q, draft):
-        """A prepaid, paid order to `dest_mandal` (left pre-pickup, so poolable)."""
-        bn = client.post("/api/offers/buy-now", headers=hdr(buyer),
-                         json={"listing_id": listing["id"], "quantity": q})
-        oid = bn.json()["order"]["id"]
-        client.post(f"/api/orders/{oid}/assign-inspection", headers=hdr(manager), json={"agent_id": 3})
-        client.post(f"/api/agent/orders/{oid}/inspection", headers=hdr(agent),
-                    json={"client_draft_id": draft, "gross_weight": q, "tare_weight": 0, "outcome": "pass"})
-        client.post(f"/api/orders/{oid}/buyer-approve", headers=hdr(buyer))
+    def _paid_order_to(dest_mandal, q, draft=None):
+        """A paid shelf order to `dest_mandal`, left pre-pickup so it's poolable."""
+        oid = _shelf_order(q)["id"]
         client.post(f"/api/orders/{oid}/confirm-quote", headers=hdr(buyer),
                     json={"to_mandal_id": dest_mandal, "route_km": 40, "payment_method": "online"})
         client.post(f"/api/orders/{oid}/pay", headers=hdr(buyer))
         return oid
 
-    pa = _paid_order_to(mandal_id, 100, "draft-pool-a")
-    pb = _paid_order_to(mandal_id, 200, "draft-pool-b")
+    pa = _paid_order_to(mandal_id, 200, "draft-pool-a")
+    pb = _paid_order_to(mandal_id, 300, "draft-pool-b")
     bal0 = client.get("/api/admin/ledger/accounts", headers=hdr(superadmin)).json()["balanced"]
     check("ledger balanced before pooling", bal0 is True)
     # Pooling needs at least two orders.
@@ -2799,16 +2403,21 @@ def run():
         )
         _db.add(_intake); _db.flush()
         check("the ledger is globally balanced to start", _global_balance(_db) == _money(0))
+        # farmer_procurement_payable + farmer_clearing are only touched by procurement
+        # intakes (this test's is rolled back each run), so they start empty. The
+        # godown_inventory asset, however, has already been relieved (COGS) by the
+        # shelf orders the pipeline settled, so we measure this intake's DELTA on it
+        # rather than an absolute zero.
+        _gi0 = _ledger.account_balance(_db, "godown_inventory")
         check("farmer procurement accounts start empty",
               _ledger.account_balance(_db, "farmer_procurement_payable") == _money(0)
-              and _ledger.account_balance(_db, "godown_inventory") == _money(0)
               and _ledger.account_balance(_db, "farmer_clearing") == _money(0))
 
         _procurement.post_intake_payable(_db, _intake); _db.flush()
         check("intake posts the farmer procurement payable",
               _ledger.account_balance(_db, "farmer_procurement_payable") == _money("2000"))
         check("intake debits the godown inventory asset",
-              _ledger.account_balance(_db, "godown_inventory") == _money("-2000"))
+              _ledger.account_balance(_db, "godown_inventory") - _gi0 == _money("-2000"))
         check("ledger stays balanced after intake", _global_balance(_db) == _money(0))
         _procurement.post_intake_payable(_db, _intake); _db.flush()
         check("posting the same intake again is idempotent",

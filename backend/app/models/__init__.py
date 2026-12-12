@@ -18,13 +18,6 @@ from app.models.finance import (
 )
 from app.models.hub import Hub, HubAgent, Intake, StockItem
 from app.models.location import District, Mandal, State
-from app.models.marketplace import (
-    RFQ,
-    Listing,
-    ListingMedia,
-    Offer,
-    OfferVersion,
-)
 from app.models.order import (
     DeliveryRun,
     DeliveryRunOrder,
@@ -89,11 +82,6 @@ __all__ = [
     "HubAgent",
     "Intake",
     "StockItem",
-    "RFQ",
-    "Listing",
-    "ListingMedia",
-    "Offer",
-    "OfferVersion",
     "DeliveryRun",
     "DeliveryRunOrder",
     "Inspection",

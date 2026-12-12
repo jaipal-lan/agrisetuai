@@ -1,13 +1,13 @@
 """Recurring (scheduled) reorders, and the reusable one-shot reorder they share.
 
-`reorder_offer` re-opens a negotiation on a past order's product at its previous
-terms (preferring the original listing, else the cheapest active listing of the
-same commodity). Both the manual `POST /orders/{id}/reorder` endpoint and the
-scheduler call it, so there is one code path. `run_due` fires every active
-standing order whose schedule has come up and advances it.
+`reorder_shelf` re-buys a past order's product from godown shelf stock: it picks
+the cheapest active `StockItem` of the same commodity and opens a fresh CONFIRMED
+shelf order at the previous quantity. Both the manual `POST /orders/{id}/reorder`
+endpoint and the scheduler call it, so there is one code path. `run_due` fires
+every active standing order whose schedule has come up and advances it.
 
-A standing order automates the *ask*, not the purchase: each firing creates a
-fresh negotiation offer the buyer still reviews and confirms.
+A standing order automates the purchase itself: each firing places a shelf order
+(subject to stock being available), which the buyer then pays for as usual.
 """
 from __future__ import annotations
 
@@ -16,58 +16,54 @@ from datetime import timedelta
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.money import D
 from app.core.money import qty as _qty
-from app.models.common import OfferStatus, ensure_aware, utcnow
-from app.models.marketplace import Listing, Offer, OfferVersion
+from app.models.common import ensure_aware, utcnow
+from app.models.hub import StockItem
 from app.models.order import Order, RecurringOrder
-from app.services import notify
+from app.models.user import User
+from app.services import notify, shelf_orders
 
 VALID_INTERVALS = (7, 14, 30)
 
 
-def reorder_offer(db: Session, order: Order, buyer_id: int, quantity=None) -> dict:
-    """Re-open a negotiation on `order`'s product at its previous terms, for
-    `buyer_id`. Prefers the original listing; falls back to the cheapest active
-    listing of the same commodity (original seller first). Does NOT commit.
-    Returns {"reorderable": True, "offer_id", ...} or {"reorderable": False, ...}.
+def reorder_shelf(db: Session, order: Order, buyer_id: int, quantity=None) -> dict:
+    """Re-buy `order`'s product from godown shelf stock for `buyer_id`: pick the
+    cheapest active shelf item of the same commodity with enough stock and open a
+    CONFIRMED order at the previous (or given) quantity. Does NOT commit. Returns
+    {"reorderable": True, "order_id", ...} or {"reorderable": False, ...}.
     """
     terms = order.accepted_terms or {}
     line = order.lines[0] if order.lines else None
-    listing = db.get(Listing, line.listing_id) if line and line.listing_id else None
-    commodity_id = terms.get("commodity_id") or (listing.commodity_id if listing else None)
-
-    if not listing or listing.status != "open" or _qty(listing.available_qty) <= _qty(0):
-        alts = [l for l in db.scalars(select(Listing).where(
-            Listing.commodity_id == commodity_id, Listing.status == "open"))
-            if l.seller_id != buyer_id and _qty(l.available_qty) > _qty(0)] if commodity_id else []
-        if not alts:
-            return {"reorderable": False, "commodity_id": commodity_id,
-                    "reason": "No active listing for this product right now. Post a requirement (RFQ) to source it."}
-        alts.sort(key=lambda l: (l.seller_id != order.seller_id, float(l.asking_price)))
-        listing = alts[0]
+    commodity_id = terms.get("commodity_id") or (
+        None if line is None else getattr(line, "commodity_id_snapshot", None))
 
     want = _qty(quantity if quantity is not None else (terms.get("quantity") or 0))
-    avail = _qty(listing.available_qty)
-    want = min(want, avail) if want > _qty(0) else avail  # clamp to what's left
+    if not commodity_id:
+        return {"reorderable": False, "commodity_id": None,
+                "reason": "We can no longer identify this product to reorder."}
 
-    offer = Offer(listing_id=listing.id, buyer_id=buyer_id, seller_id=listing.seller_id,
-                  status=OfferStatus.OPEN)
-    db.add(offer)
-    db.flush()
-    now = utcnow()
-    db.add(OfferVersion(
-        offer_id=offer.id, version_no=1, proposer_role="buyer", proposer_id=buyer_id,
-        price_per_unit=D(terms.get("price_per_unit") or listing.asking_price),
-        quantity=want, unit=listing.unit,
-        grade_spec_id=terms.get("grade_spec_id") or listing.grade_spec_id,
-        expires_at=now + timedelta(hours=48), created_at=now,
-    ))
-    notify.send(db, user_id=listing.seller_id, title="Repeat offer received",
-                body=f"A returning buyer re-ordered {want} {listing.unit}.",
-                object_type="offer", object_id=offer.id)
-    return {"reorderable": True, "offer_id": offer.id, "listing_id": listing.id,
-            "commodity_id": listing.commodity_id, "quantity": str(want)}
+    candidates = [
+        si for si in db.scalars(select(StockItem).where(
+            StockItem.commodity_id == commodity_id, StockItem.status == "active"))
+        if _qty(si.available_qty) > _qty(0)
+    ]
+    if want > _qty(0):
+        candidates = [si for si in candidates if _qty(si.available_qty) >= want]
+    if not candidates:
+        return {"reorderable": False, "commodity_id": commodity_id,
+                "reason": "This product isn't in stock at any godown right now. Please try again later."}
+    candidates.sort(key=lambda si: float(si.shelf_price))
+    stock = candidates[0]
+
+    if want <= _qty(0):
+        want = min(_qty(stock.available_qty), _qty(stock.min_order_qty or 0) or _qty(stock.available_qty))
+
+    buyer = db.get(User, buyer_id)
+    new_order = shelf_orders.create_shelf_order(
+        db, stock_item=stock, buyer=buyer, quantity=float(want), actor_id=buyer_id)
+    return {"reorderable": True, "order_id": new_order.id,
+            "order_public_id": new_order.public_id, "stock_item_id": stock.id,
+            "commodity_id": commodity_id, "quantity": str(want)}
 
 
 def next_run(interval_days: int, now=None):
@@ -92,14 +88,14 @@ def run_due(db: Session, now=None) -> int:
                 ro.status, ro.last_result, ro.last_run_at = "cancelled", "source order gone", now
                 db.commit()
                 continue
-            res = reorder_offer(db, order, ro.buyer_id, quantity=ro.quantity)
+            res = reorder_shelf(db, order, ro.buyer_id, quantity=ro.quantity)
             if res.get("reorderable"):
-                ro.last_result = f"offer {res['offer_id']} created"
+                ro.last_result = f"order {res['order_public_id']} placed"
                 notify.send(db, user_id=ro.buyer_id, title="Repeat order placed",
-                            body=f"Your standing order re-opened a negotiation ({res.get('quantity')} units). Review and confirm it.",
-                            object_type="offer", object_id=res["offer_id"])
+                            body=f"Your standing order placed a new order ({res.get('quantity')} units) from godown stock. Pay to confirm it.",
+                            object_type="order", object_id=res["order_id"])
             else:
-                ro.last_result = res.get("reason", "no active listing")
+                ro.last_result = res.get("reason", "not in stock")
                 notify.send(db, user_id=ro.buyer_id, title="Repeat order couldn't be placed",
                             body=ro.last_result, object_type="recurring_order", object_id=ro.id)
             ro.last_run_at = now

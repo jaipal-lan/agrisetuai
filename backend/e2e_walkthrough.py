@@ -81,76 +81,52 @@ def main():
     step("all role accounts authenticate (farmer/buyer/agent/leader/manager/transport/superadmin)",
          all([farmer, buyer, agent, leader, manager, transport, superadmin]))
 
-    # ================= 1. SELLING (farmer) =================
-    head("1. SELLING — farmer lists produce and publishes it")
+    # ================= 1. INTAKE (agent buys from farmer, stocks the shelf) =================
+    head("1. INTAKE — agent receives produce from the farmer and stocks the godown")
+    farmer_id = c.get("/api/auth/me", headers=hdr(farmer)).json()["id"]
     commodities = c.get("/api/catalog/commodities").json()
     paddy = next(x for x in commodities if x["category"] == "paddy")
-    grade_id = c.get(f"/api/catalog/commodities/{paddy['id']}/grades").json()[0]["id"]
-    mandals = c.get("/api/locations/mandals", params={"district_id": 1}).json()
-    mandal_id = mandals[0]["id"]
-    r = c.post("/api/listings", headers=hdr(farmer), json={
-        "commodity_id": paddy["id"], "grade_spec_id": grade_id,
-        "total_qty": 1000, "min_order_qty": 100, "asking_price": 25.0,
-        "mandal_id": mandal_id, "harvest_year": 2026, "quality_grade": "A", "defect_pct": 2.0})
-    listing = r.json()
-    step("farmer creates a listing", r.status_code == 201, f"listing #{listing.get('id')}")
-    step("listing starts as draft", listing["status"] == "draft")
-    step("full inventory available (1000 kg, nothing reserved)", listing["total_qty"] == "1000.000")
-    # Publishing is gated on at least 3 sample images (quality gate).
-    noimg = c.post(f"/api/listings/{listing['id']}/publish", headers=hdr(farmer))
-    step("publish blocked until sample images are added (quality gate)", noimg.status_code == 400)
-    for n in range(1, 4):
-        c.post(f"/api/listings/{listing['id']}/media", headers=hdr(farmer),
-               json={"object_key": f"sample/e2e-paddy-{n}.svg", "media_type": "image"})
-    pub = c.post(f"/api/listings/{listing['id']}/publish", headers=hdr(farmer))
-    step("farmer publishes the listing -> open", pub.status_code == 200 and pub.json()["status"] == "open")
-    step("published listing is now publicly discoverable (open)",
-         c.get(f"/api/listings/{listing['id']}").json()["status"] == "open"
-         and any(p["commodity_id"] == paddy["id"] for p in c.get("/api/listings/products").json()))
+    hubs = c.get("/api/hubs/mine", headers=hdr(agent)).json()
+    step("field agent operates a godown (hub)", len(hubs) >= 1, f"{len(hubs)} hub(s)")
+    hub_id = hubs[0]["id"]
+    intk = c.post(f"/api/hubs/{hub_id}/intakes", headers=hdr(agent), json={
+        "farmer_id": farmer_id, "commodity_id": paddy["id"],
+        "net_weight": 1000, "quality_grade": "A", "procurement_price_per_kg": 22.0})
+    step("agent records an intake from the farmer", intk.status_code == 201, f"intake #{intk.json().get('id')}")
+    intake = intk.json()
+    step("intake owes the farmer the procurement total (1000kg x ₹22 = ₹22000)",
+         intake["procurement_total"] == "22000.00")
+    stocked = c.post(f"/api/hubs/intakes/{intake['id']}/stock", headers=hdr(agent),
+                     json={"shelf_price": 24.0})
+    step("agent stocks the intake onto the shelf at ₹24/kg", stocked.status_code in (200, 201))
+    shelf = c.get(f"/api/hubs/{hub_id}/stock", headers=hdr(agent)).json()
+    paddy_stock = next(s for s in shelf if s["commodity"] == paddy["name"]
+                       and s["shelf_price"] == "24.00")
+    stock_id = paddy_stock["id"]
+    step("the shelf now carries the paddy stock at the set price",
+         paddy_stock["shelf_price"] == "24.00" and float(paddy_stock["available_qty"]) >= 1000)
+    step("intake grade carried onto the shelf item", paddy_stock["quality_grade"] == "A")
 
-    # ================= 2. BOOKING (buyer) =================
-    head("2. BOOKING — buyer negotiates, order is created, quoted and paid")
-    o = c.post("/api/offers", headers=hdr(buyer),
-               json={"listing_id": listing["id"], "price_per_unit": 22.0, "quantity": 500}).json()
-    step("buyer opens an offer (awaits seller)", o["awaiting_role"] == "seller", f"offer #{o['id']}")
-    cc = c.post(f"/api/offers/{o['id']}/counter", headers=hdr(farmer),
-                json={"price_per_unit": 24.0, "quantity": 500})
-    step("farmer counters (v2, awaits buyer)",
-         len(cc.json()["versions"]) == 2 and cc.json()["awaiting_role"] == "buyer")
-    acc = c.post(f"/api/offers/{o['id']}/accept", headers=hdr(buyer)).json()
-    order = acc["order"]
+    # ================= 2. BOOKING (buyer buys from the shelf) =================
+    head("2. BOOKING — buyer purchases from godown shelf stock")
+    det = c.get(f"/api/stock/{stock_id}", headers=hdr(buyer)).json()
+    step("buyer sees the shelf item (shelf price only, no mandi price)",
+         det["shelf_price"] == "24.00" and "mandi" not in det)
+    buy = c.post(f"/api/stock/{stock_id}/buy", headers=hdr(buyer), json={"quantity": 500})
+    step("buyer buys 500 kg -> a CONFIRMED order (goods already verified at intake)",
+         buy.status_code == 201, f"order {buy.json()['order'].get('public_id')}")
+    order = buy.json()["order"]
     oid = order["id"]
-    step("buyer accepts -> provisional order", order["status"] == "provisional_agreement", f"order #{oid}")
+    step("order is born confirmed (no per-order inspection in the hub model)",
+         order["status"] == "confirmed")
     step("accepted price snapshotted at 24.00", order["accepted_terms"]["price_per_unit"] == "24.00")
-    rel = c.get(f"/api/listings/{listing['id']}").json()
-    step("500 kg reserved on the listing, 500 still available",
-         rel["reserved_qty"] == "500.000" and rel["available_qty"] == "500.000")
+    restock = c.get(f"/api/hubs/{hub_id}/stock", headers=hdr(agent)).json()
+    rs = next(s for s in restock if s["id"] == stock_id)
+    step("500 kg reserved on the shelf item, 500 still available",
+         str(rs["reserved_qty"]) == "500.000" and float(rs["available_qty"]) == 500.0)
 
-    # ================= 3. INSPECTION (field manager assigns -> field agent) =================
-    head("3. AGENTS — leadership assigns inspection; field agent inspects on-site")
-    # Inspection assignment is a mandal field-leader / superadmin function (RBAC).
-    denied = c.post(f"/api/orders/{oid}/assign-inspection", headers=hdr(manager), json={"agent_id": agent_id})
-    step("district manager is NOT allowed to assign inspection (mandal-leader role)", denied.status_code == 403)
-    asg = c.post(f"/api/orders/{oid}/assign-inspection", headers=hdr(leader), json={"agent_id": agent_id})
-    step("field leader assigns the inspection to an agent", asg.json()["status"] == "inspection_assigned")
-    jobs = c.get("/api/agent/jobs", headers=hdr(agent)).json()
-    step("field agent sees the assigned job in their queue",
-         any(j["order_id"] == oid for j in jobs))
-    insp = c.post(f"/api/agent/orders/{oid}/inspection", headers=hdr(agent), json={
-        "client_draft_id": "e2e-insp-1", "gross_weight": 505, "tare_weight": 5,
-        "scale_ref": "SCALE-1", "outcome": "pass",
-        "checklist": {"foreign_matter": "low", "moisture_pct": 12},
-        "evidence": ["priv:kyc/insp.jpg"]})
-    step("agent submits a PASS inspection -> buyer approval pending",
-         insp.json()["order_status"] == "buyer_approval_pending")
-    dup = c.post(f"/api/agent/orders/{oid}/inspection", headers=hdr(agent), json={
-        "client_draft_id": "e2e-insp-1", "gross_weight": 505, "tare_weight": 5, "outcome": "pass"})
-    step("offline-draft idempotency: re-sync is deduped", dup.json().get("duplicate") is True)
-
-    # ================= 4. APPROVAL -> QUOTE -> PAYMENT =================
-    head("4. APPROVAL, QUOTE & PAYMENT — buyer approves, quote locks, buyer pays")
-    ap = c.post(f"/api/orders/{oid}/buyer-approve", headers=hdr(buyer))
-    step("buyer approves the inspected lot -> confirmed", ap.json()["status"] == "confirmed")
+    # ================= 3. QUOTE -> PAYMENT =================
+    head("3. QUOTE & PAYMENT — buyer locks the quote and pays")
     qz = c.post(f"/api/orders/{oid}/confirm-quote", headers=hdr(buyer), json={"route_km": 40}).json()
     step("quote locks -> payment_pending", qz["status"] == "payment_pending")
     q = qz["quote"]
@@ -164,18 +140,17 @@ def main():
     led = c.get("/api/admin/ledger/accounts", headers=hdr(superadmin)).json()
     step("double-entry ledger balanced after payment", led["balanced"] is True)
 
-    # ================= 5. PACKING (agent) =================
-    head("5. PACKING — agent seals the lot; certificate issued")
+    # ================= 4. PACKING (agent) =================
+    head("4. PACKING — agent seals the lot; certificate issued")
     pk = c.post(f"/api/orders/{oid}/packing-complete", headers=hdr(agent),
                 json={"packing_video": "sample/pack.mp4"}).json()
     step("packing complete -> ready_for_pickup", pk["order"]["status"] == "ready_for_pickup")
     step("lot id issued", str(pk.get("lot_id", "")).startswith("LOT-"), pk.get("lot_id"))
-    cert = c.get(f"/api/orders/{oid}/certificate", headers=hdr(buyer)).json()
-    step("verified lot certificate issued with measured net weight",
-         str(cert.get("certificate_id", "")).startswith("ASVL-") and cert["measured"]["net_qty_kg"] is not None)
+    # In the hub model goods are verified/graded at intake, not by a per-order
+    # inspection, so the order-level inspection certificate is not issued here.
 
-    # ================= 6. TRANSPORT + TRACKING =================
-    head("6. TRANSPORT & TRACKING — carrier onboarding, auto-assign, GPS trail")
+    # ================= 5. TRANSPORT + TRACKING =================
+    head("5. TRANSPORT & TRACKING — carrier onboarding, auto-assign, GPS trail")
     tst = c.post("/api/carriers", headers=hdr(superadmin), json={
         "name": "E2E Courier", "code": "E2E", "vehicle_classes": ["mini_truck"],
         "service_areas": ["Guntur"]}).json()
@@ -227,22 +202,23 @@ def main():
     step("shipment delivered -> delivered_pending_acceptance",
          dv.json()["order"]["status"] == "delivered_pending_acceptance")
 
-    # ================= 7. ACCEPTANCE + SETTLEMENT =================
-    head("7. ACCEPTANCE & SETTLEMENT — buyer accepts, money settles")
+    # ================= 6. ACCEPTANCE + SETTLEMENT =================
+    head("6. ACCEPTANCE & SETTLEMENT — buyer accepts, money settles")
     ac2 = c.post(f"/api/orders/{oid}/acceptance", headers=hdr(buyer))
     step("buyer accepts delivery -> settled", ac2.json()["status"] == "settled")
-    rel2 = c.get(f"/api/listings/{listing['id']}").json()
-    step("reserved released, 500 kg marked sold",
-         rel2["sold_qty"] == "500.000" and rel2["reserved_qty"] == "0.000")
+    rel2 = next(s for s in c.get(f"/api/hubs/{hub_id}/stock", headers=hdr(agent)).json()
+                if s["id"] == stock_id)
+    step("reserved released, 500 kg marked sold on the shelf item",
+         str(rel2["sold_qty"]) == "500.000" and str(rel2["reserved_qty"]) == "0.000")
     led2 = c.get("/api/admin/ledger/accounts", headers=hdr(superadmin)).json()
-    step("ledger still balanced after settlement; seller_payable cleared",
-         led2["balanced"] is True and led2["accounts"].get("seller_payable") == "0.00")
+    step("ledger still balanced after settlement; no seller payout (platform owns the goods)",
+         led2["balanced"] is True and led2["accounts"].get("seller_payable", "0.00") == "0.00")
     te = c.get("/api/transport/earnings", headers=hdr(transport)).json()
     step("transport partner accrued a payout for the trip",
          te["trip_count"] >= 1 and float(te["pending_total"]) > 0, f"₹{te['pending_total']} pending")
 
-    # ================= 8. ADMIN MONITORING (superadmin) =================
-    head("8. ADMIN MONITORING — superadmin oversight")
+    # ================= 7. ADMIN MONITORING (superadmin) =================
+    head("7. ADMIN MONITORING — superadmin oversight")
     kpi = c.get("/api/admin/kpis", headers=hdr(superadmin))
     step("admin KPIs load", kpi.status_code == 200)
     gmv = c.get("/api/admin/gmv-series", headers=hdr(superadmin), params={"days": 30})
@@ -251,7 +227,7 @@ def main():
     step("admin risk/fraud flags load", risk.status_code == 200 and "flags" in risk.json(),
          f"{risk.json().get('count', 0)} flags")
     pos = c.get("/api/admin/payouts", headers=hdr(superadmin)).json()
-    step("admin sees pending seller + transport payouts", pos.get("pending_count", 0) >= 1)
+    step("admin sees pending procurement (farmer) + transport payouts", pos.get("pending_count", 0) >= 1)
     # Safety gate: payouts disburse ONLY to verified payee accounts.
     blocked_run = c.post("/api/admin/payouts/run", headers=hdr(superadmin), json={})
     step("payout run correctly BLOCKED (409) while payee accounts unverified",
@@ -278,8 +254,8 @@ def main():
     step("non-admin is forbidden from the payout run (RBAC)",
          c.post("/api/admin/payouts/run", headers=hdr(agent), json={}).status_code in (401, 403))
 
-    # ================= 9. LEADERSHIP VIEWS (leader + manager) =================
-    head("9. LEADERSHIP — field leader & field manager control tower + dashboards")
+    # ================= 8. LEADERSHIP VIEWS (leader + manager) =================
+    head("8. LEADERSHIP — field leader & field manager control tower + dashboards")
     for who, tok in [("field leader", leader), ("field manager", manager)]:
         ct = c.get("/api/logistics/control-tower", headers=hdr(tok))
         j = ct.json() if ct.status_code == 200 else {}

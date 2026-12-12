@@ -108,12 +108,12 @@ def manage_commodities(
     db: Session = Depends(get_db),
 ):
     """Staff catalogue view: every product incl. removed ones, each flagged with
-    status, who requested removal (and why), and how many listings use it — so a
-    superadmin can decide safely."""
-    from app.models.marketplace import Listing
+    status, who requested removal (and why), and how much shelf stock uses it — so
+    a superadmin can decide safely."""
+    from app.models.hub import StockItem
 
     counts = dict(db.execute(
-        select(Listing.commodity_id, func.count(Listing.id)).group_by(Listing.commodity_id)
+        select(StockItem.commodity_id, func.count(StockItem.id)).group_by(StockItem.commodity_id)
     ).all())
     names = {u.id: (u.name or u.phone) for u in db.scalars(select(User))}
     rows = db.scalars(select(Commodity).order_by(Commodity.active.desc(), Commodity.category, Commodity.name))

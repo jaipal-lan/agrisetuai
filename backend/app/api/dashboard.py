@@ -15,7 +15,6 @@ from app.core.money import money
 from app.core.rbac import Role
 from app.models.common import OrderStatus as S
 from app.models.finance import Payout
-from app.models.marketplace import Listing, Offer, RFQ
 from app.models.order import Order, Shipment
 from app.models.support import Dispute, Notification
 from app.models.team import AgentTarget, TeamMeeting
@@ -119,53 +118,35 @@ def dashboard(user: User = Depends(get_current_user), db: Session = Depends(get_
         Notification.deferred.is_(False)))
 
     if role == Role.FARMER:
-        active_listings = _count(db, select(func.count(Listing.id)).where(
-            Listing.seller_id == user.id, Listing.status == "open"))
-        open_negotiations = _count(db, select(func.count(Offer.id)).where(
-            Offer.seller_id == user.id, Offer.status == "open"))
-        active_orders = _count(db, select(func.count(Order.id)).where(
-            Order.seller_id == user.id, Order.status.not_in(_TERMINAL)))
+        # Hub model: a farmer hands produce to an agent at intake and is paid for
+        # it (procurement payout); they can also buy from godown shelves.
         pending_payout = money(0)
         for p in db.scalars(select(Payout).where(Payout.seller_id == user.id, Payout.status == "pending")):
             pending_payout += money(p.amount)
-        # A farmer can also buy — surface their buying activity too.
         buying_orders = _count(db, select(func.count(Order.id)).where(
             Order.buyer_id == user.id, Order.status.not_in(_TERMINAL)))
         cards = [
-            {"label": "Active listings", "value": active_listings, "href": "/sell"},
-            {"label": "Open negotiations", "value": open_negotiations, "href": "/offers", "alert": open_negotiations > 0},
-            {"label": "Orders selling", "value": active_orders, "href": "/orders"},
-            {"label": "Awaiting payout", "value": f"₹{pending_payout}", "href": "/earnings"},
+            {"label": "Awaiting payout", "value": f"₹{pending_payout}", "href": "/farmer/deliveries"},
             {"label": "Orders buying", "value": buying_orders, "href": "/orders"},
         ]
         actions = [
             {"label": "My deliveries", "href": "/farmer/deliveries", "primary": True},
-            {"label": "List produce", "href": "/sell"},
-            {"label": "Buy produce", "href": "/"},
-            {"label": "My offers", "href": "/offers"},
+            {"label": "Shop godown stock", "href": "/shop"},
+            {"label": "My cart", "href": "/cart"},
             {"label": "My orders", "href": "/orders"},
-            {"label": "Earnings", "href": "/earnings"},
             {"label": "Invoices", "href": "/invoices"},
             {"label": "Market prices", "href": "/prices"},
         ]
 
     elif role in (Role.BUYER_HOUSEHOLD, Role.BUYER_BUSINESS):
-        open_offers = _count(db, select(func.count(Offer.id)).where(
-            Offer.buyer_id == user.id, Offer.status == "open"))
         active_orders = _count(db, select(func.count(Order.id)).where(
             Order.buyer_id == user.id, Order.status.not_in(_TERMINAL)))
-        open_rfqs = _count(db, select(func.count(RFQ.id)).where(
-            RFQ.buyer_id == user.id, RFQ.status == "open"))
         cards = [
-            {"label": "Open offers", "value": open_offers, "href": "/offers", "alert": open_offers > 0},
             {"label": "Orders in progress", "value": active_orders, "href": "/orders"},
-            {"label": "Open requests (RFQ)", "value": open_rfqs, "href": "/requests"},
         ]
         actions = [
             {"label": "Shop godown stock", "href": "/shop", "primary": True},
             {"label": "My cart", "href": "/cart"},
-            {"label": "Post a requirement", "href": "/requests"},
-            {"label": "My offers", "href": "/offers"},
             {"label": "My orders", "href": "/orders"},
             {"label": "Invoices", "href": "/invoices"},
         ]
@@ -243,8 +224,9 @@ def dashboard(user: User = Depends(get_current_user), db: Session = Depends(get_
                    {"label": "My earnings", "href": "/transport"}]
 
     else:  # superadmin
+        from app.models.hub import StockItem
         total_orders = _count(db, select(func.count(Order.id)))
-        open_listings = _count(db, select(func.count(Listing.id)).where(Listing.status == "open"))
+        open_listings = _count(db, select(func.count(StockItem.id)).where(StockItem.status == "active"))
         pending_kyc = (_count(db, select(func.count(FarmerProfile.user_id)).where(FarmerProfile.verification_status == "pending"))
                        + _count(db, select(func.count(BuyerProfile.user_id)).where(BuyerProfile.verification_status == "pending")))
         open_disputes = _count(db, select(func.count(Dispute.id)).where(Dispute.status != "decided"))
@@ -254,7 +236,7 @@ def dashboard(user: User = Depends(get_current_user), db: Session = Depends(get_
             {"label": "Total orders", "value": total_orders, "href": "/admin"},
             {"label": "Held at warehouse", "value": at_warehouse, "href": "/admin", "alert": at_warehouse > 0},
             {"label": "GMV (settled)", "value": f"₹{_settled_gmv(db)}", "href": "/admin"},
-            {"label": "Open listings", "value": open_listings, "href": "/"},
+            {"label": "Active shelf stock", "value": open_listings, "href": "/admin"},
             {"label": "Pending KYC", "value": pending_kyc, "href": "/admin", "alert": pending_kyc > 0},
             {"label": "Open disputes", "value": open_disputes, "href": "/support", "alert": open_disputes > 0},
             {"label": "Pending payouts", "value": pending_payouts, "href": "/admin", "alert": pending_payouts > 0},

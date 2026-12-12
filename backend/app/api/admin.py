@@ -18,7 +18,6 @@ from app.models.common import LedgerDirection
 from app.models.common import OrderStatus as S
 from app.models.finance import CreditLine, LedgerEntry, Payout, PayoutBatch, ReconException, WithdrawalRequest
 from app.models.location import District, Mandal, State
-from app.models.marketplace import Listing, Offer, RFQ
 from app.models.order import DeliveryRun, Inspection, Order
 from app.models.support import Dispute, SupportTicket
 from app.models.user import AgentProfile, BuyerProfile, FarmerProfile, Organisation, User
@@ -35,7 +34,8 @@ def kpis(user=Depends(_staff), db: Session = Depends(get_db)):
     total_orders = db.scalar(select(func.count(Order.id))) or 0
     settled = db.scalar(select(func.count(Order.id)).where(Order.status == S.SETTLED)) or 0
     cancelled = db.scalar(select(func.count(Order.id)).where(Order.status == S.CANCELLED)) or 0
-    open_listings = db.scalar(select(func.count(Listing.id)).where(Listing.status == "open")) or 0
+    from app.models.hub import StockItem
+    open_listings = db.scalar(select(func.count(StockItem.id)).where(StockItem.status == "active")) or 0
 
     # GMV = product value of settled trades (from accepted terms).
     gmv = money(0)

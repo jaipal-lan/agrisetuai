@@ -14,7 +14,6 @@ class Order(Base, TimestampMixin):
     public_id: Mapped[str] = mapped_column(String(20), unique=True, index=True)
     buyer_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
     seller_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
-    offer_id: Mapped[int | None] = mapped_column(ForeignKey("offers.id"))
     assigned_agent_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), index=True)
 
     status: Mapped[str] = mapped_column(
@@ -120,8 +119,7 @@ class OrderLine(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     order_id: Mapped[int] = mapped_column(ForeignKey("orders.id"), index=True)
-    listing_id: Mapped[int | None] = mapped_column(ForeignKey("listings.id"))
-    # v2 hub model: the shelf item this line draws from (replaces listing_id).
+    # v2 hub model: the godown shelf item this line draws from.
     stock_item_id: Mapped[int | None] = mapped_column(ForeignKey("stock_items.id"), index=True)
     lot_id: Mapped[int | None] = mapped_column(ForeignKey("lots.id"))
 
@@ -208,7 +206,6 @@ class Lot(Base, TimestampMixin):
     id: Mapped[int] = mapped_column(primary_key=True)
     public_id: Mapped[str] = mapped_column(String(20), unique=True, index=True)
     parent_lot_id: Mapped[int | None] = mapped_column(ForeignKey("lots.id"))
-    source_listing_id: Mapped[int | None] = mapped_column(ForeignKey("listings.id"))
     seller_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
     commodity_id: Mapped[int] = mapped_column(ForeignKey("commodities.id"))
     quantity: Mapped[float] = mapped_column(Numeric(14, 3))

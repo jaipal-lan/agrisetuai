@@ -9,7 +9,7 @@ from app.core.money import D
 from app.core.rbac import Role
 from app.models.catalog import Commodity
 from app.models.common import utcnow
-from app.models.marketplace import Listing
+from app.models.hub import Hub, StockItem
 from app.models.order import Order
 from app.models.pricing import PricingRule
 from app.services import audit
@@ -194,18 +194,19 @@ def publish_rule(rule_id: int, user=Depends(_superadmin), db: Session = Depends(
 def order_pricing_context(db: Session, order: Order) -> tuple[int | None, str | None]:
     """Resolve (mandal_id, handling_class) for an order.
 
-    Prefers the commodity/mandal snapshotted into accepted_terms (works for both
-    listing- and RFQ-based orders); falls back to the source listing.
+    Uses the commodity/mandal snapshotted into accepted_terms (every shelf order
+    carries both); falls back to the source shelf item.
     """
     terms = order.accepted_terms or {}
     commodity_id = terms.get("commodity_id")
     mandal_id = terms.get("mandal_id")
     if commodity_id is None:
         line = order.lines[0] if order.lines else None
-        listing = db.get(Listing, line.listing_id) if line and line.listing_id else None
-        if listing:
-            commodity_id = listing.commodity_id
-            mandal_id = listing.mandal_id
+        si = db.get(StockItem, line.stock_item_id) if line and line.stock_item_id else None
+        if si:
+            commodity_id = si.commodity_id
+            hub = db.get(Hub, si.hub_id)
+            mandal_id = hub.mandal_id if hub else None
     handling_class = None
     if commodity_id:
         commodity = db.get(Commodity, commodity_id)

@@ -97,19 +97,40 @@ def login_seeded(client, phone):
     return r.json()["token"]
 
 
-def publish_listing(client, token, commodity_id, grade_id, mandal_id, qty, price, unit_hint=None):
-    body = {"commodity_id": commodity_id, "grade_spec_id": grade_id,
-            "total_qty": qty, "min_order_qty": max(1, qty // 20), "asking_price": price,
-            "mandal_id": mandal_id, "harvest_year": 2026, "quality_grade": "A", "defect_pct": 1.5}
-    r = timed("listing_create", lambda: client.post("/api/listings", headers=hdr(token), json=body))
-    if r.status_code != 201:
-        return None
-    lid = r.json()["id"]
-    for i in range(3):
-        client.post(f"/api/listings/{lid}/media", headers=hdr(token),
-                    json={"object_key": f"sample/vol-{lid}-{i}.svg", "media_type": "image"})
-    pr = client.post(f"/api/listings/{lid}/publish", headers=hdr(token))
-    return r.json() if pr.status_code == 200 and pr.json().get("status") == "open" else None
+def seed_hub_stock(mandal_rows, cat, agent_id, per_hub=4):
+    """Create a godown Hub per mandal (at its centroid) and stock several shelf
+    StockItems directly in the DB — the hub-model equivalent of a listing corpus.
+    Returns a list of dicts: {stock_id, mandal_id, state, price}."""
+    from decimal import Decimal as _D
+
+    from app.core.database import SessionLocal
+    from app.models.hub import Hub, StockItem
+    from app.models.location import Mandal
+
+    out = []
+    with SessionLocal() as s:
+        for idx, (mandal_id, mandal_name, state) in enumerate(mandal_rows):
+            m = s.get(Mandal, mandal_id)
+            hub = Hub(name=f"{mandal_name} Mandal Kendra", mandal_id=mandal_id,
+                      latitude=m.latitude if m else None, longitude=m.longitude if m else None,
+                      serviceable_radius_km=_D(100), lead_agent_id=agent_id, status="active")
+            s.add(hub)
+            s.flush()
+            for j in range(per_hub):
+                cid, gid = cat[(idx + j) % len(cat)]
+                price = _D(str(24.0 + j))
+                si = StockItem(hub_id=hub.id, commodity_id=cid, grade_spec_id=gid,
+                               quality_grade="A", unit="kg",
+                               total_qty=_D(500), reserved_qty=_D(0), sold_qty=_D(0),
+                               min_order_qty=_D(10), shelf_price=price,
+                               avg_cost_per_unit=_D(str(20.0 + j)), currency="INR",
+                               status="active", created_by=agent_id)
+                s.add(si)
+                s.flush()
+                out.append({"stock_id": si.id, "mandal_id": mandal_id,
+                            "state": state, "price": float(price)})
+        s.commit()
+    return out
 
 
 def run():
@@ -161,36 +182,35 @@ def run():
             break
     check("catalog has gradeable commodities", len(cat) >= 3)
 
-    print("\n== High-volume seed: farmers + listings across every region ==")
-    FARMERS = len(all_mandals)                 # one farmer per opened mandal
-    LISTINGS_PER_FARMER = 4
-    listings = []                              # (listing_id, mandal_id, state)
+    print("\n== High-volume seed: godowns + shelf stock across every region ==")
     mandal_state = {mid: st for st, lst in regions.items() for (mid, _) in lst}
-    for i in range(FARMERS):
-        mandal_id = all_mandals[i]
-        tok = register(client, f"9180100{i:05d}", "farmer", f"Farmer {i}")
-        for j in range(LISTINGS_PER_FARMER):
-            cid, gid = cat[(i + j) % len(cat)]
-            lst = publish_listing(client, tok, cid, gid, mandal_id,
-                                  qty=200 + 10 * j, price=20.0 + j)
-            if lst:
-                listings.append((lst["id"], mandal_id, mandal_state[mandal_id]))
-    print(f"    farmers registered: {FARMERS}")
-    print(f"    listings published: {len(listings)} (target {FARMERS * LISTINGS_PER_FARMER})")
-    check("bulk listing corpus published", len(listings) >= FARMERS * LISTINGS_PER_FARMER * 0.95)
-    check("listings span both states",
-          len({s for (_, _, s) in listings}) == 2)
+    # One godown per opened mandal (capped to keep the run brisk), each holding
+    # several shelf stock items.
+    HUBS = min(len(all_mandals), 40)
+    mandal_rows = []
+    for st, lst in regions.items():
+        for (mid, mname) in lst:
+            mandal_rows.append((mid, mname, st))
+    mandal_rows = mandal_rows[:HUBS]
+    stock = timed("stock_seed", lambda: seed_hub_stock(mandal_rows, cat, agent_id, per_hub=4))
+    print(f"    godowns created: {len(mandal_rows)}")
+    print(f"    shelf stock items: {len(stock)} (target {len(mandal_rows) * 4})")
+    check("bulk shelf-stock corpus created", len(stock) >= len(mandal_rows) * 4 * 0.95)
+    check("shelf stock spans both states",
+          len({s["state"] for s in stock}) == 2)
 
     print("\n== Discovery under load ==")
-    grid = timed("discovery_grid", lambda: client.get("/api/listings/products").json())
-    check("product grid returns under load", isinstance(grid, list) and len(grid) > 0)
-    for _ in range(20):
-        timed("discovery_list", lambda: client.get("/api/listings").json())
-    # 'near you' from a few region centroids
-    for lat, lng in [(17.49, 78.39), (16.31, 80.44), (17.69, 83.22), (14.44, 79.99)]:
-        timed("discovery_near", lambda: client.get(
-            "/api/listings", params={"lat": lat, "lng": lng}).json())
-    check("discovery p95 under 400ms", pct(_timings.get("discovery_list", []), 95) < 400)
+    # 'nearest shelf stock' queried from every seeded mandal (hub-model discovery).
+    buyer0 = register(client, "918030000000", "buyer_household", "Discovery Probe")
+    sample_mandals = [row[0] for row in mandal_rows]
+    for mid in sample_mandals[:24]:
+        timed("stock_nearby", lambda mid=mid: client.get(
+            "/api/stock/nearby", headers=hdr(buyer0), params={"mandal_id": mid}).json())
+    probe = client.get("/api/stock/nearby", headers=hdr(buyer0),
+                       params={"mandal_id": sample_mandals[0]}).json()
+    check("nearby discovery returns shelf items under load",
+          isinstance(probe.get("items"), list) and probe.get("count", 0) > 0)
+    check("discovery p95 under 400ms", pct(_timings.get("stock_nearby", []), 95) < 400)
 
     print("\n== Full order lifecycles across regions ==")
     BUYERS = 16
@@ -201,10 +221,11 @@ def run():
     LIFECYCLES = 30
     settled = 0
     step_fail = {}
-    # Spread chosen listings across the corpus (and thus across regions).
-    stride = max(1, len(listings) // LIFECYCLES)
-    chosen = listings[::stride][:LIFECYCLES]
-    for n, (lid, mandal_id, state) in enumerate(chosen):
+    # Spread chosen stock items across the corpus (and thus across regions).
+    stride = max(1, len(stock) // LIFECYCLES)
+    chosen = stock[::stride][:LIFECYCLES]
+    for n, item in enumerate(chosen):
+        stock_id, state = item["stock_id"], item["state"]
         buyer = buyers[n % BUYERS]
 
         def stage(name, fn, ok):
@@ -216,31 +237,14 @@ def run():
 
         t0 = time.perf_counter()
         try:
-            r, g = stage("buy_now",
-                         lambda: client.post("/api/offers/buy-now", headers=hdr(buyer),
-                                             json={"listing_id": lid, "quantity": 50}),
-                         lambda r: r.status_code == 200 and r.json().get("order"))
+            # Hub model: buy from shelf -> a CONFIRMED order (no inspection/approval).
+            r, g = stage("buy",
+                         lambda: client.post(f"/api/stock/{stock_id}/buy", headers=hdr(buyer),
+                                             json={"quantity": 50}),
+                         lambda r: r.status_code == 201 and r.json().get("order"))
             if not g:
                 continue
             oid = r.json()["order"]["id"]
-            _, g = stage("assign_inspection",
-                         lambda: client.post(f"/api/orders/{oid}/assign-inspection",
-                                             headers=hdr(superadmin), json={"agent_id": agent_id}),
-                         lambda r: r.status_code == 200)
-            if not g:
-                continue
-            _, g = stage("inspection",
-                         lambda: client.post(f"/api/agent/orders/{oid}/inspection",
-                                             headers=hdr(agent),
-                                             json={"gross_weight": 10.2, "tare_weight": 0.2,
-                                                   "outcome": "pass",
-                                                   "checklist": {"moisture_pct": 12}}),
-                         lambda r: r.status_code == 200)
-            if not g:
-                continue
-            stage("buyer_approve",
-                  lambda: client.post(f"/api/orders/{oid}/buyer-approve", headers=hdr(buyer)),
-                  lambda r: r.status_code == 200)
             stage("confirm_quote",
                   lambda: client.post(f"/api/orders/{oid}/confirm-quote", headers=hdr(buyer),
                                       json={"route_km": 25}),
@@ -314,15 +318,14 @@ def run():
     # ---- Latency report ----
     print("\n== Latency (ms) ==")
     print(f"  {'operation':<22}{'n':>6}{'p50':>9}{'p95':>9}{'max':>9}")
-    order = ["listing_create", "discovery_grid", "discovery_list", "discovery_near",
-             "order_lifecycle", "admin_kpis", "open_all"]
+    order = ["stock_seed", "stock_nearby", "order_lifecycle", "admin_kpis", "open_all"]
     for label in order:
         v = _timings.get(label, [])
         if v:
             print(f"  {label:<22}{len(v):>6}{pct(v,50):>9.1f}{pct(v,95):>9.1f}{max(v):>9.1f}")
 
     print("\n" + "=" * 54)
-    print(f"  VOLUME SUMMARY: {FARMERS} farmers, {len(listings)} listings, "
+    print(f"  VOLUME SUMMARY: {len(mandal_rows)} godowns, {len(stock)} shelf items, "
           f"{BUYERS} buyers, {settled}/{len(chosen)} orders settled")
     print(f"  across {tg + ap} serviceable mandals (TG {tg} / AP {ap})")
     print(f"==== {_checks['pass']} passed, {_checks['fail']} failed ====")

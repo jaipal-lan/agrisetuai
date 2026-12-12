@@ -101,7 +101,6 @@ class QualityCase(Base, TimestampMixin):
     id: Mapped[int] = mapped_column(primary_key=True)
     public_id: Mapped[str] = mapped_column(String(20), unique=True, index=True)
     opener_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
-    listing_id: Mapped[int | None] = mapped_column(ForeignKey("listings.id"))
     lot_id: Mapped[int | None] = mapped_column(ForeignKey("lots.id"), index=True)
     order_id: Mapped[int | None] = mapped_column(ForeignKey("orders.id"))
     layer: Mapped[str] = mapped_column(String(24), default="camera")  # camera|instrument|lab|qr|ai_flag

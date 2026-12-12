@@ -163,16 +163,8 @@ function Nav() {
       {shopper && <Menu label={t("buy")} items={[
         it(true, "/shop", t("sh_title")),
         it(true, "/cart", t("ct_title")),
-        it(true, "/", t("marketplace")),
         // Market/mandi prices are for farmers & field staff, not buyers.
         it(seller, "/prices", t("market_prices")),
-        it(true, "/requests", t("requests")),
-        it(true, "/offers", t("my_offers")),
-      ]} />}
-
-      {seller && <Menu label={t("sell")} items={[
-        it(true, "/sell", t("sell")),
-        it(true, "/earnings", t("earnings")),
       ]} />}
 
       {shopper && <Menu label={t("my_orders")} items={[
@@ -187,7 +179,6 @@ function Nav() {
         it(carrier, "/transport", t("transport")),
         it(agent || carrier, "/scan", "Scan"),
         it(staff, "/admin", t("admin")),
-        it(true, "/requests", t("requests")),
         it(true, "/prices", t("market_prices")),
         it(true, "/track", t("track")),
       ]} />}

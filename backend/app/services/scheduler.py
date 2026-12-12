@@ -131,43 +131,6 @@ def raise_meeting_reminders(db: Session) -> int:
     return sent
 
 
-def escalate_stale_rfqs(db: Session) -> int:
-    """Open buyer requests with no accepted offer after rfq_escalation_hours are
-    escalated to field agents to source (PO-style follow-up). Each RFQ is
-    escalated once. Returns the number escalated."""
-    from app.core.config import settings
-    from app.models.common import RFQStatus, ensure_aware, utcnow
-    from app.models.marketplace import RFQ, RfqComment
-    from app.models.user import AgentProfile
-
-    now = utcnow()
-    cutoff_hours = settings.rfq_escalation_hours
-    agents = list(db.scalars(select(AgentProfile)))
-    sent = 0
-    for rfq in db.scalars(select(RFQ).where(
-        RFQ.status == str(RFQStatus.OPEN), RFQ.escalated.is_(False)
-    )):
-        created = ensure_aware(rfq.created_at) if rfq.created_at else now
-        if (now - created).total_seconds() < cutoff_hours * 3600:
-            continue
-        areas = set(rfq.source_mandal_ids or ([rfq.destination_mandal_id] if rfq.destination_mandal_id else []))
-        for ap in agents:
-            svc = set(ap.service_mandals or [])
-            if not areas or (svc & areas) or not svc:
-                notify.send(db, user_id=ap.user_id, title="Request needs sourcing",
-                            body=f"No farmer accepted request #{rfq.id} within {cutoff_hours}h. "
-                                 "Please follow up with farmers and source it.",
-                            object_type="rfq", object_id=rfq.id)
-        db.add(RfqComment(rfq_id=rfq.id, author_id=None, is_system=True,
-                          body=f"Escalated to field agents — no farmer accepted within {cutoff_hours}h."))
-        rfq.escalated = True
-        rfq.escalated_at = now.isoformat()
-        sent += 1
-    if sent:
-        db.commit()
-    return sent
-
-
 def auto_accept_delivered_orders(db: Session) -> int:
     """Auto-accept (complete + settle) orders whose inspect-at-unboxing window has
     elapsed with no defect reported, so sellers aren't left waiting on silent buyers.
@@ -248,86 +211,8 @@ def expire_unpaid_orders(db: Session) -> int:
     return cancelled
 
 
-def expire_stale_listings(db: Session) -> int:
-    """Mark OPEN listings untouched for listing_stale_days as EXPIRED so dormant
-    produce drops out of search. Reserved/sold quantity is held by orders, not the
-    listing's status, so expiring never strands stock. Returns the number expired."""
-    from datetime import timedelta
-
-    from app.core.config import settings
-    from app.models.common import ListingStatus, ensure_aware, utcnow
-    from app.models.marketplace import Listing
-
-    days = settings.listing_stale_days
-    if not days or days <= 0:
-        return 0
-    cutoff = utcnow() - timedelta(days=days)
-    n = 0
-    for lst in db.scalars(select(Listing).where(Listing.status == str(ListingStatus.OPEN))):
-        ts = ensure_aware(lst.updated_at) or ensure_aware(lst.created_at)
-        if ts and ts < cutoff:
-            lst.status = str(ListingStatus.EXPIRED)
-            n += 1
-    if n:
-        db.commit()
-    return n
-
-
-def expire_stale_rfqs(db: Session) -> int:
-    """Mark OPEN buyer requests older than rfq_stale_days (or past their needed-by
-    date) as EXPIRED so they stop soliciting offers. Returns the number expired."""
-    from datetime import date, timedelta
-
-    from app.core.config import settings
-    from app.models.common import RFQStatus, ensure_aware, utcnow
-    from app.models.marketplace import RFQ, RfqComment
-
-    days = settings.rfq_stale_days
-    if not days or days <= 0:
-        return 0
-    now = utcnow()
-    cutoff = now - timedelta(days=days)
-    n = 0
-    for rfq in db.scalars(select(RFQ).where(RFQ.status == str(RFQStatus.OPEN))):
-        created = ensure_aware(rfq.created_at)
-        past_needed = False
-        if rfq.needed_by:
-            try:
-                past_needed = date.fromisoformat(rfq.needed_by) < now.date()
-            except ValueError:
-                pass
-        if (created and created < cutoff) or past_needed:
-            rfq.status = str(RFQStatus.EXPIRED)
-            db.add(RfqComment(rfq_id=rfq.id, author_id=None, is_system=True,
-                              body="Request expired — no longer open for offers."))
-            n += 1
-    if n:
-        db.commit()
-    return n
-
-
-def expire_stale_offers(db: Session) -> int:
-    """Flip OPEN negotiation offers whose latest version has lapsed to EXPIRED, so a
-    stale offer never lingers as actionable. (Accept/counter already expire lazily on
-    touch; this sweeps the ones nobody touches.) Returns the number expired."""
-    from app.models.common import OfferStatus, ensure_aware, utcnow
-    from app.models.marketplace import Offer
-
-    now = utcnow()
-    n = 0
-    for offer in db.scalars(select(Offer).where(Offer.status == str(OfferStatus.OPEN))):
-        latest = max(offer.versions, key=lambda v: v.version_no, default=None)
-        exp = ensure_aware(latest.expires_at) if latest else None
-        if exp and exp < now:
-            offer.status = str(OfferStatus.EXPIRED)
-            n += 1
-    if n:
-        db.commit()
-    return n
-
-
 def run_recurring_orders(db: Session) -> int:
-    """Fire buyers' standing orders that are due (re-open their negotiations) and
+    """Fire buyers' standing orders that are due (re-buy from shelf stock) and
     advance each schedule. Returns the number fired. Never raises."""
     from app.services import recurring
 
@@ -360,19 +245,14 @@ def run_scheduled_jobs(db: Session, *, force_prices: bool = False) -> dict:
     digests = compile_digests(db)
     prices = refresh_market_prices(db, force=force_prices)
     meeting_reminders = raise_meeting_reminders(db)
-    rfq_escalations = escalate_stale_rfqs(db)
     auto_accepts = auto_accept_delivered_orders(db)
     expired_orders = expire_unpaid_orders(db)
-    expired_listings = expire_stale_listings(db)
-    expired_rfqs = expire_stale_rfqs(db)
-    expired_offers = expire_stale_offers(db)
     recurring_fired = run_recurring_orders(db)
     recon_open = reconcile_payments(db)
     return {"ran_at": utcnow().isoformat(), "digests_sent": digests,
             "prices_refreshed": prices, "meeting_reminders": meeting_reminders,
-            "rfq_escalations": rfq_escalations, "auto_accepted_orders": auto_accepts,
-            "expired_unpaid_orders": expired_orders, "expired_listings": expired_listings,
-            "expired_rfqs": expired_rfqs, "expired_offers": expired_offers,
+            "auto_accepted_orders": auto_accepts,
+            "expired_unpaid_orders": expired_orders,
             "recurring_orders_fired": recurring_fired,
             "reconciliation_open_exceptions": recon_open}
 
