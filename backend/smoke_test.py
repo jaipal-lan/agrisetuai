@@ -3152,6 +3152,60 @@ def run():
     check("an agent cannot open the farmer-only view",
           client.get("/api/hubs/farmer-intakes", headers=hdr(agent)).status_code == 403)
 
+    print("\n== Escalation matrix (v2: open -> route up the ladder -> resolve) ==")
+    _eb = {"object_type": "order", "object_id": "KS-ESC-TEST", "category": "delivery",
+           "subject": "Order stuck in transit", "priority": "high", "start_level": 2}
+    _eo = client.post("/api/escalations", json=_eb, headers=hdr(buyer))
+    check("anyone can open an escalation", _eo.status_code == 201)
+    _esc = _eo.json()
+    _escid = _esc["id"]
+    check("it starts at the field-leader rung with an SLA clock",
+          _esc["level"] == 2 and _esc["assignee_role"] == "field_leader"
+          and _esc["sla_due_at"] and _esc["overdue"] is False)
+    check("opening the same object again is idempotent",
+          client.post("/api/escalations", json=_eb, headers=hdr(buyer)).json()["id"] == _escid)
+    check("the opener sees it in their list",
+          any(e["id"] == _escid for e in client.get("/api/escalations", headers=hdr(buyer)).json()))
+    check("the responsible leader sees it in their queue",
+          any(e["id"] == _escid for e in client.get("/api/escalations", headers=hdr(manager)).json()))
+    check("a lower-rung agent cannot escalate it",
+          client.post(f"/api/escalations/{_escid}/escalate", json={}, headers=hdr(agent)).status_code == 403)
+
+    _up = client.post(f"/api/escalations/{_escid}/escalate",
+                      json={"note": "No response from leader"}, headers=hdr(manager))
+    check("the leader can push it up to the manager", _up.status_code == 200)
+    check("escalating bumps the level and reassigns the role",
+          _up.json()["level"] == 3 and _up.json()["assignee_role"] == "field_manager"
+          and _up.json()["status"] == "escalated")
+
+    _rz = client.post(f"/api/escalations/{_escid}/resolve",
+                      json={"resolution": "Rerouted and delivered"}, headers=hdr(superadmin))
+    check("a superadmin can resolve any escalation",
+          _rz.status_code == 200 and _rz.json()["status"] == "resolved")
+    check("resolving a closed escalation is refused",
+          client.post(f"/api/escalations/{_escid}/resolve", json={}, headers=hdr(superadmin)).status_code == 409)
+
+    # SLA auto-escalation: a breached clock bumps the item one rung.
+    _db = SessionLocal()
+    try:
+        from app.models.escalation import Escalation as _Esc
+        from app.models.common import utcnow as _utcnow
+        from app.services import escalation as _esvc
+        from datetime import timedelta as _td
+        _e2 = _esvc.open_escalation(_db, object_type="intake", object_id="KS-SLA-TEST",
+                                    category="payment", subject="SLA breach test",
+                                    opened_by=None, priority="urgent", start_level=2)
+        _db.flush()
+        _e2.sla_due_at = _utcnow() - _td(hours=1)  # already overdue
+        _db.commit()
+        _before = _e2.level
+        _bumped = _esvc.auto_escalate_overdue(_db)
+        _db.refresh(_e2)
+        check("an overdue escalation is auto-escalated up the ladder",
+              _bumped >= 1 and _e2.level == _before + 1)
+    finally:
+        _db.close()
+
     print(f"\n==== {_checks['pass']} passed, {_checks['fail']} failed ====")
     return _checks["fail"] == 0
 
