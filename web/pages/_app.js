@@ -158,12 +158,14 @@ function Nav() {
 
       {/* Guests: a few direct links. Logged-in users: grouped menus. */}
       {!user && <Link href="/">{t("marketplace")}</Link>}
-      {!user && <Link href="/prices">{t("market_prices")}</Link>}
       {!user && <Link href="/track">{t("track")}</Link>}
 
       {shopper && <Menu label={t("buy")} items={[
+        it(true, "/shop", t("sh_title")),
+        it(true, "/cart", t("ct_title")),
         it(true, "/", t("marketplace")),
-        it(true, "/prices", t("market_prices")),
+        // Market/mandi prices are for farmers & field staff, not buyers.
+        it(seller, "/prices", t("market_prices")),
         it(true, "/requests", t("requests")),
         it(true, "/offers", t("my_offers")),
       ]} />}

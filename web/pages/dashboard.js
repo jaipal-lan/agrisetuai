@@ -29,6 +29,7 @@ const DASH_KEY = {
   "Admin console": "da_admin_console", "Disputes & refunds": "da_disputes", "Delivery jobs": "da_delivery_jobs", "My earnings": "da_my_earnings",
   "Control tower": "da_control_tower",
   "Godown console": "da_godown", "My deliveries": "da_my_deliveries",
+  "Shop godown stock": "da_shop_stock", "My cart": "da_my_cart",
   "Farmer": "role_farmer", "Household buyer": "role_household", "Business buyer": "role_business",
   "Field agent": "role_field_agent", "Field leader": "role_field_leader", "Field manager": "role_field_manager",
   "Transport partner": "role_transport", "Superadmin": "role_superadmin",
