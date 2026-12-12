@@ -2,6 +2,7 @@
 from app.models.audit import AuditLog
 from app.models.barcode import Bag, BagScan
 from app.models.carrier import Carrier
+from app.models.cart import CartItem
 from app.models.catalog import Commodity, GradeSpec, Variety
 from app.models.finance import (
     CreditLine,
@@ -66,6 +67,7 @@ __all__ = [
     "Bag",
     "BagScan",
     "Carrier",
+    "CartItem",
     "Commodity",
     "GradeSpec",
     "Variety",

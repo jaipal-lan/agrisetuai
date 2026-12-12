@@ -2998,6 +2998,86 @@ def run():
     _no_loc = client.get("/api/stock/nearby", params={"commodity_id": _far_id}, headers=hdr(agent))
     check("discovery asks for a location when none can be resolved", _no_loc.status_code == 400)
 
+    print("\n== Multi-hub cart (v2 hub model: add -> split checkout) ==")
+    # Two hubs; H1 holds two items (one shipment), H2 holds one (a second shipment).
+    _db = SessionLocal()
+    try:
+        _agent_u = _db.scalar(_select(_User).where(_User.phone == "919000000002"))
+        _coms = list(_db.scalars(_select(_Commodity).order_by(_Commodity.id)))
+
+        def _mk_hub(name):
+            h = _Hub(name=name, status="active", lead_agent_id=_agent_u.id)
+            _db.add(h); _db.flush()
+            return h
+
+        def _mk_stock(hub, com, total=100, price=50):
+            s = _SI(hub_id=hub.id, commodity_id=com.id, unit="kg", total_qty=_D(str(total)),
+                    shelf_price=_D(str(price)), min_order_qty=_D("0"), status="active",
+                    created_by=_agent_u.id)
+            _db.add(s); _db.flush()
+            return s
+
+        _h1, _h2 = _mk_hub("Cart Kendra 1"), _mk_hub("Cart Kendra 2")
+        _s1 = _mk_stock(_h1, _coms[3], price=50)
+        _s2 = _mk_stock(_h1, _coms[4], price=60)
+        _s3 = _mk_stock(_h2, _coms[5], price=70)
+        _s4 = _mk_stock(_h1, _coms[6], total=100, price=80)  # will be sold out before checkout
+        _db.commit()
+        _s1id, _s2id, _s3id, _s4id = _s1.id, _s2.id, _s3.id, _s4.id
+    finally:
+        _db.close()
+
+    check("adding a shelf item opens the cart",
+          client.post("/api/cart/items", json={"stock_item_id": _s1id, "quantity": 30}, headers=hdr(buyer)).status_code == 201)
+    client.post("/api/cart/items", json={"stock_item_id": _s2id, "quantity": 40}, headers=hdr(buyer))
+    client.post("/api/cart/items", json={"stock_item_id": _s3id, "quantity": 30}, headers=hdr(buyer))
+    _c4 = client.post("/api/cart/items", json={"stock_item_id": _s4id, "quantity": 30}, headers=hdr(buyer))
+    _cart = client.get("/api/cart", headers=hdr(buyer)).json()
+    check("the cart holds every added product", _cart["count"] == 4)
+    check("the cart counts shipments per hub (H1 x3 items + H2 x1 = 2)", _cart["shipment_count"] == 2)
+    check("the cart subtotal sums the line totals",
+          _cart["subtotal"] == str(_money(_D("30") * _D("50") + _D("40") * _D("60")
+                                     + _D("30") * _D("70") + _D("30") * _D("80"))))
+
+    # Updating and removing a line.
+    _c4_id = next(it["id"] for it in _cart["items"] if it["stock_item_id"] == _s4id)
+    check("a cart line quantity can be changed",
+          client.patch(f"/api/cart/items/{_c4_id}", json={"quantity": 50}, headers=hdr(buyer)).status_code == 200)
+    check("over-ordering a line is rejected",
+          client.patch(f"/api/cart/items/{_c4_id}", json={"quantity": 9999}, headers=hdr(buyer)).status_code == 409)
+
+    # Auto-remove: sell out S4's stock behind the buyer's back, then view the cart.
+    _db = SessionLocal()
+    try:
+        _si4 = _db.get(_SI, _s4id)
+        _si4.reserved_qty = _si4.total_qty  # available -> 0
+        _si4.status = "out_of_stock"
+        _db.commit()
+    finally:
+        _db.close()
+    _cart2 = client.get("/api/cart", headers=hdr(buyer)).json()
+    check("a sold-out item is auto-removed from the cart on view",
+          _s4id in _cart2.get("removed_sold_out", []) and _cart2["count"] == 3)
+
+    # Checkout splits the remaining 3 items (across 2 hubs) into 3 shelf orders.
+    _co = client.post("/api/cart/checkout", headers=hdr(buyer)).json()
+    check("checkout creates one shelf order per cart item", _co["order_count"] == 3)
+    check("shipment responsibility splits per hub/agent", _co["shipment_count"] == 2)
+    check("every checkout order is a born-confirmed shelf order",
+          all(o["status"] == str(_OS.CONFIRMED) for o in _co["orders"]))
+    check("the cart is emptied after checkout",
+          client.get("/api/cart", headers=hdr(buyer)).json()["count"] == 0)
+
+    _db = SessionLocal()
+    try:
+        _o0 = _db.get(_Order, _co["orders"][0]["order_id"])
+        check("a checkout order reserves its shelf stock and is shelf-sourced",
+              _so.is_shelf_order(_o0) and _o0.lines[0].stock_item_id is not None)
+        _si1 = _db.get(_SI, _s1id)
+        check("the ordered item's stock is reserved", _qty(_si1.reserved_qty) == _qty("30"))
+    finally:
+        _db.close()
+
     print(f"\n==== {_checks['pass']} passed, {_checks['fail']} failed ====")
     return _checks["fail"] == 0
 
