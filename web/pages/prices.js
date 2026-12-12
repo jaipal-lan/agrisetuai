@@ -1,9 +1,13 @@
 import { useEffect, useMemo, useState } from "react";
 
-import { api } from "../lib/api";
+import { api, getUser } from "../lib/api";
 import { usePoll } from "../lib/hooks";
+import { GROUPS, roleGate } from "../lib/roles";
 import { useI18n } from "../lib/i18n";
 import { localizeName } from "../lib/translit";
+
+// Who may see mandi/market prices: farmers and field staff, never buyers.
+const PRICE_ROLES = [...GROUPS.seller, ...GROUPS.agent];
 
 // Is this a per-quintal unit (so it can be shown per-kg)? AGMARKNET is mostly
 // ₹/quintal, but a few commodities (eggs, coconut) report per piece/unit — those
@@ -23,6 +27,7 @@ const unitLabel = (unit, unitMode) =>
 // Today's government-declared mandi prices, all-India, product-wise.
 export default function Prices() {
   const { t, lang } = useI18n();
+  const [me, setMe] = useState(null);
   // Emoji by category; the label itself is translated via t(`cat_<key>`).
   const CAT_EMOJI = {
     all: "", vegetable: "🥬", fruit: "🍎", cereal: "🌾", pulse: "🫘",
@@ -54,6 +59,8 @@ export default function Prices() {
     else list.sort((a, b) => (a.commodity || "").localeCompare(b.commodity || ""));
     return list;
   }, [commodities, cat, q, sortBy]);
+
+  useEffect(() => { setMe(getUser()); }, []);
 
   // Market prices refresh daily; re-fetch the list every 2 min so a new import
   // shows up without a manual reload (pauses when the tab is hidden).
@@ -90,6 +97,9 @@ export default function Prices() {
       </div>
     ) : null
   );
+
+  const gate = roleGate(me, PRICE_ROLES, { label: t("market_prices") });
+  if (gate) return gate;
 
   return (
     <div>

@@ -29,7 +29,7 @@ function Rating({ value, count, size = 13 }) {
 }
 
 // A reusable product-grid card (featured, near-you, full grid all share it).
-function ProductCard({ p, lang, t }) {
+function ProductCard({ p, lang, t, showMandi }) {
   const name = lang === "te" && p.commodity_te ? p.commodity_te : localizeName(p.commodity, lang);
   const available = p.offering_count > 0;
   return (
@@ -48,7 +48,7 @@ function ProductCard({ p, lang, t }) {
             ₹{p.price_min}{p.price_max !== p.price_min ? `–${p.price_max}` : ""}
             <small> {t("per_kg")}</small>
           </div>
-          {p.mandi?.modal_per_kg != null && (
+          {showMandi && p.mandi?.modal_per_kg != null && (
             <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
               {t("mandi_label")} ₹{p.mandi.modal_per_kg}/kg
               {p.mandi.delta_pct != null && (
@@ -73,7 +73,7 @@ function ProductCard({ p, lang, t }) {
 }
 
 // A compact "just listed" card for the fresh strip.
-function FreshCard({ f, lang, t }) {
+function FreshCard({ f, lang, t, showMandi }) {
   const name = lang === "te" && f.commodity_te ? f.commodity_te : localizeName(f.commodity, lang);
   return (
     <Link href={`/product/${f.commodity_id}`} className="card fresh-card" style={{ color: "inherit" }}>
@@ -83,7 +83,7 @@ function FreshCard({ f, lang, t }) {
         {f.agent_verified && <span className="badge">✓</span>}
       </div>
       <div className="price" style={{ fontSize: 18, margin: "4px 0" }}>₹{f.price}<small> /kg</small></div>
-      {f.mandi?.delta_pct != null && (
+      {showMandi && f.mandi?.delta_pct != null && (
         <div className="muted" style={{ fontSize: 11, marginBottom: 2 }}>
           <b style={{ color: f.mandi.delta_pct > 0 ? "var(--amber-600)" : "var(--green-600, #2e7d32)" }}>
             {f.mandi.delta_pct > 0 ? "+" : ""}{f.mandi.delta_pct}% {t("mandi_vs")}
@@ -124,6 +124,8 @@ export default function Marketplace() {
   // Any active search, filter or non-default sort switches to the full grid.
   const browsing = !!(q.trim() || category || minRating || sort !== "name");
   const isBuyer = me && ["buyer_household", "buyer_business"].includes(me.role);
+  // Mandi/market prices are for farmers & field staff only — never buyers/guests.
+  const showMandi = me && ["farmer", "field_agent", "field_leader", "field_manager", "superadmin"].includes(me.role);
 
   useEffect(() => {
     setMe(getUser());
@@ -227,7 +229,7 @@ export default function Marketplace() {
           <div className="empty"><span className="emoji">🔍</span><p>{t("no_match")}</p></div>
         ) : (
           <div className="grid">
-            {products.map((p) => <ProductCard key={p.commodity_id} p={p} lang={lang} t={t} />)}
+            {products.map((p) => <ProductCard key={p.commodity_id} p={p} lang={lang} t={t} showMandi={showMandi} />)}
           </div>
         )
       ) : !disc ? (
@@ -334,7 +336,7 @@ export default function Marketplace() {
                 <p className="muted">{t("nothing_near")}</p>
               ) : (
                 <div className="grid">
-                  {disc.near_you.products.map((p) => <ProductCard key={p.commodity_id} p={p} lang={lang} t={t} />)}
+                  {disc.near_you.products.map((p) => <ProductCard key={p.commodity_id} p={p} lang={lang} t={t} showMandi={showMandi} />)}
                 </div>
               )}
             </section>
@@ -361,7 +363,7 @@ export default function Marketplace() {
             <section className="disc-section">
               <div className="section-head"><h2>⭐ {t("featured")}</h2></div>
               <div className="grid">
-                {disc.featured.map((p) => <ProductCard key={p.commodity_id} p={p} lang={lang} t={t} />)}
+                {disc.featured.map((p) => <ProductCard key={p.commodity_id} p={p} lang={lang} t={t} showMandi={showMandi} />)}
               </div>
             </section>
           )}
@@ -385,7 +387,7 @@ export default function Marketplace() {
             <section className="disc-section">
               <div className="section-head"><h2>🌱 {t("just_listed")}</h2></div>
               <div className="fresh-strip">
-                {disc.fresh.map((f) => <FreshCard key={f.listing_id} f={f} lang={lang} t={t} />)}
+                {disc.fresh.map((f) => <FreshCard key={f.listing_id} f={f} lang={lang} t={t} showMandi={showMandi} />)}
               </div>
             </section>
           )}

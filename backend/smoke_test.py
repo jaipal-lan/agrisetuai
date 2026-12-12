@@ -3152,6 +3152,16 @@ def run():
     check("an agent cannot open the farmer-only view",
           client.get("/api/hubs/farmer-intakes", headers=hdr(agent)).status_code == 403)
 
+    print("\n== Buyer sees the shelf storefront, not mandi prices (v2) ==")
+    _buyer_actions = client.get("/api/dashboard", headers=hdr(buyer)).json()["actions"]
+    _buyer_hrefs = [a["href"] for a in _buyer_actions]
+    check("the buyer dashboard offers the godown shelf storefront", "/shop" in _buyer_hrefs)
+    check("the buyer dashboard offers their cart", "/cart" in _buyer_hrefs)
+    check("the buyer dashboard does NOT surface mandi/market prices", "/prices" not in _buyer_hrefs)
+    # Market prices stay available to farmers (and field staff) in their own dashboard.
+    _farmer_hrefs = [a["href"] for a in client.get("/api/dashboard", headers=hdr(farmer)).json()["actions"]]
+    check("the farmer dashboard still offers market prices", "/prices" in _farmer_hrefs)
+
     print("\n== Escalation matrix (v2: open -> route up the ladder -> resolve) ==")
     _eb = {"object_type": "order", "object_id": "KS-ESC-TEST", "category": "delivery",
            "subject": "Order stuck in transit", "priority": "high", "start_level": 2}
