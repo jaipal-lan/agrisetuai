@@ -139,7 +139,8 @@ def dashboard(user: User = Depends(get_current_user), db: Session = Depends(get_
             {"label": "Orders buying", "value": buying_orders, "href": "/orders"},
         ]
         actions = [
-            {"label": "List produce", "href": "/sell", "primary": True},
+            {"label": "My deliveries", "href": "/farmer/deliveries", "primary": True},
+            {"label": "List produce", "href": "/sell"},
             {"label": "Buy produce", "href": "/"},
             {"label": "My offers", "href": "/offers"},
             {"label": "My orders", "href": "/orders"},
@@ -181,7 +182,10 @@ def dashboard(user: User = Depends(get_current_user), db: Session = Depends(get_
             {"label": "My targets", "value": my_targets, "href": "/agent"},
             {"label": "Upcoming meetings", "value": meetings, "href": "/agent", "alert": meetings > 0},
         ]
-        actions = [{"label": "Inspection jobs", "href": "/agent", "primary": True}]
+        actions = [
+            {"label": "Godown console", "href": "/godown", "primary": True},
+            {"label": "Inspection jobs", "href": "/agent"},
+        ]
 
     elif role in (Role.FIELD_LEADER, Role.FIELD_MANAGER):
         # Mandal lead / district manager: oversee verification + the pipeline.
@@ -205,6 +209,7 @@ def dashboard(user: User = Depends(get_current_user), db: Session = Depends(get_
         ]
         actions = [
             {"label": "Team console", "href": "/team", "primary": True},
+            {"label": "Godown console", "href": "/godown"},
             {"label": "Control tower", "href": "/control-tower"},
             {"label": "Inspection jobs", "href": "/agent"},
             {"label": "Market prices", "href": "/prices"},

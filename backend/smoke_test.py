@@ -3136,6 +3136,12 @@ def run():
           client.patch(f"/api/hubs/stock/{_ohs_stock_id}", json={"set_total_qty": -1},
                        headers=hdr(agent)).status_code == 409)
 
+    _mh = client.get("/api/hubs/mine", headers=hdr(agent))
+    check("an agent sees the godowns they operate",
+          _mh.status_code == 200 and any(h["id"] == _ohid for h in _mh.json()))
+    check("a buyer has no godowns to operate",
+          client.get("/api/hubs/mine", headers=hdr(buyer)).status_code == 403)
+
     _fi = client.get("/api/hubs/farmer-intakes", headers=hdr(farmer))
     check("a farmer sees their handed-over goods", _fi.status_code == 200)
     _fij = _fi.json()
