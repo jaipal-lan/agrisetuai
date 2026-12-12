@@ -2770,7 +2770,7 @@ def run():
     print("\n== Procurement ledger (v2 agent->farmer, two-sided) ==")
     from sqlalchemy import select as _select
     from app.core.database import SessionLocal
-    from app.core.money import D as _D, money as _money
+    from app.core.money import D as _D, money as _money, qty as _qty
     from app.models.catalog import Commodity as _Commodity
     from app.models.common import LedgerDirection as _LD
     from app.models.finance import LedgerEntry as _LedgerEntry
@@ -2835,6 +2835,97 @@ def run():
         check("the farmer payout is marked processed", _po.status == "processed")
         check("ledger stays balanced after disbursement", _global_balance(_db) == _money(0))
         _db.rollback()  # self-contained section; leave the smoke DB untouched
+    finally:
+        _db.close()
+
+    print("\n== Shelf orders (v2 hub model: buy -> pay -> settle) ==")
+    from app.models.common import OrderStatus as _OS
+    from app.models.finance import Payout as _Payout
+    from app.models.hub import StockItem as _SI
+    from app.models.location import Mandal as _Mandal
+    from app.models.order import Order as _Order
+    from app.services import order_acceptance as _oa, shelf_orders as _so
+    from app.services.state_machine import transition as _trans
+
+    # Stand up a godown + shelf item (no admin API for hubs yet — that lands in a
+    # later PR), then exercise the buyer-facing flow over HTTP.
+    _db = SessionLocal()
+    try:
+        _buyer_u = _db.scalar(_select(_User).where(_User.phone == "919000000004"))
+        _agent_u = _db.scalar(_select(_User).where(_User.phone == "919000000002"))
+        _com = _db.scalar(_select(_Commodity))
+        _mandal = (_db.scalar(_select(_Mandal).where(_Mandal.latitude.isnot(None)))
+                   or _db.scalar(_select(_Mandal)))
+        _hub = _Hub(name="Smoke Kendra", status="active", lead_agent_id=_agent_u.id,
+                    mandal_id=_mandal.id if _mandal else None,
+                    latitude=_mandal.latitude if _mandal else None,
+                    longitude=_mandal.longitude if _mandal else None)
+        _db.add(_hub); _db.flush()
+        _stock = _SI(hub_id=_hub.id, commodity_id=_com.id, unit="kg",
+                     total_qty=_D("100"), shelf_price=_D("50"), avg_cost_per_unit=_D("30"),
+                     min_order_qty=_D("0"), status="active", created_by=_agent_u.id)
+        _db.add(_stock); _db.commit()
+        _stock_id, _mandal_id, _agent_id, _buyer_id = _stock.id, _hub.mandal_id, _agent_u.id, _buyer_u.id
+    finally:
+        _db.close()
+
+    _r = client.post(f"/api/stock/{_stock_id}/buy", json={"quantity": 30}, headers=hdr(buyer))
+    check("buyer can purchase shelf stock", _r.status_code == 201)
+    _ord = _r.json()["order"]
+    _oid = _ord["id"]
+    check("shelf order is born CONFIRMED (skips the 5 inspection states + buyer approval)",
+          _ord["status"] == str(_OS.CONFIRMED))
+    check("the order snapshots its hub source",
+          _ord["accepted_terms"].get("source") == "hub")
+    _gs = client.get(f"/api/stock/{_stock_id}", headers=hdr(buyer)).json()
+    check("shelf availability drops by the reserved quantity", _gs["available_qty"] == "70.000")
+
+    _cq = client.post(f"/api/orders/{_oid}/confirm-quote",
+                      json={"to_mandal_id": _mandal_id, "payment_method": "online"}, headers=hdr(buyer))
+    check("a born-confirmed shelf order can be quoted", _cq.status_code == 200)
+    _q = _cq.json()["quote"]
+    check("a shelf quote carries no per-order inspection fee", _money(_q["inspection_fee"]) == _money(0))
+
+    _pay = client.post(f"/api/orders/{_oid}/pay", headers=hdr(buyer))
+    check("shelf order payment is captured",
+          _pay.status_code == 200 and _pay.json()["status"] == str(_OS.PAID))
+
+    _db = SessionLocal()
+    try:
+        def _obal(acct):
+            return _ledger.account_balance(_db, acct, order_id=_oid)
+        check("shelf sale credits platform sales revenue (not a seller payable)",
+              _obal("platform_sales_revenue") == _money(_q["net_product_value"]))
+        check("shelf sale accrues no seller payable", _obal("seller_payable") == _money(0))
+        check("the ledger stays globally balanced after a shelf payment",
+              _global_balance(_db) == _money(0))
+
+        # Drive the order to delivered, then settle (acceptance). The farmer was
+        # paid at intake, so settlement must NOT create a seller payout — it moves
+        # stock reserved -> sold and relieves godown inventory at cost (COGS).
+        _o = _db.get(_Order, _oid)
+        for _st in (_OS.PACKING, _OS.READY_FOR_PICKUP, _OS.PICKED_UP, _OS.IN_TRANSIT,
+                    _OS.OUT_FOR_DELIVERY, _OS.DELIVERED_PENDING_ACCEPTANCE):
+            _trans(_db, _o, _st, actor_id=_agent_id)
+        _db.flush()
+        _hist = [e.to_status for e in _o.status_events]
+        check("a shelf order never enters an inspection state",
+              not any("inspection" in (s or "") for s in _hist))
+
+        _oa.accept_and_settle(_db, _o, actor_id=_buyer_id)
+        _db.commit()
+        check("the settled shelf order reaches SETTLED", _o.status == str(_OS.SETTLED))
+        _si2 = _db.get(_SI, _stock_id)
+        check("settlement moves shelf stock reserved -> sold",
+              _qty(_si2.sold_qty) == _qty("30") and _qty(_si2.reserved_qty) == _qty(0))
+        check("COGS debits the expense at procurement cost (30kg x Rs.30)",
+              _obal("cogs") == _money("-900"))
+        check("COGS relieves the godown inventory asset by the same amount",
+              _obal("godown_inventory") == _money("900"))
+        check("a shelf sale accrues no seller payout (the platform owns the goods)",
+              _db.scalar(_select(_Payout).where(_Payout.order_id == _oid)) is None)
+        check("the ledger stays globally balanced after shelf settlement",
+              _global_balance(_db) == _money(0))
     finally:
         _db.close()
 

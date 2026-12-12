@@ -723,10 +723,14 @@ def confirm_quote(
     # the tracking timeline route to the right door.
     order.accepted_terms = {**terms, **dest}
 
+    # Shelf (hub-model) orders carry no per-order inspection fee — the goods were
+    # weighed, graded and verified once at intake, not inspected per order.
+    from app.services.shelf_orders import is_shelf_order
     from app.services.pricing_engine import billable_kg_for
     quote = compute(rule, QuoteInput(
         product_value=product_value, billable_kg=billable_kg_for(terms.get("unit"), terms["quantity"]),
         route_km=route.route_km, commission_discount_pct=D(0),
+        include_inspection=not is_shelf_order(order),
     ))
     qjson = quote.to_json()
     qjson["route_km_source"] = route.source
@@ -789,16 +793,35 @@ def capture_order_payment(db: Session, order: Order, *, idempotency_key: str,
         "cod_receivable": "COD receivable (collect on delivery)",
         "credit_receivable": "credit receivable (buyer pays on terms)",
     }.get(cash_account, "buyer payment captured")
-    platform_rev = money(q["service_fee"]) + money(q.get("seller_commission", "0"))
-    legs = [
-        Leg(cash_account, LedgerDirection.DEBIT, buyer_total, debit_memo),
-        Leg("seller_payable", LedgerDirection.CREDIT, money(order.seller_payable), "seller proceeds"),
-        Leg("platform_revenue", LedgerDirection.CREDIT, platform_rev, "service fee + commission"),
-        Leg("transport_payable", LedgerDirection.CREDIT, money(q["transport_charge"]), "transport"),
-        Leg("agent_fee_payable", LedgerDirection.CREDIT, money(q["inspection_fee"]), "inspection"),
-        Leg("packing_revenue", LedgerDirection.CREDIT, money(q["packing_fee"]), "packing"),
-        Leg("tax_payable", LedgerDirection.CREDIT, money(q["tax"]), "tax"),
-    ]
+    from app.services.shelf_orders import is_shelf_order
+
+    if is_shelf_order(order):
+        # Hub model: the platform owns the goods (bought from the farmer at
+        # intake), so the product value is platform sales revenue, not a seller
+        # payable, and there is no per-order inspection fee (verified at intake).
+        # The COGS is relieved from godown_inventory at settlement.
+        legs = [
+            Leg(cash_account, LedgerDirection.DEBIT, buyer_total, debit_memo),
+            Leg("platform_sales_revenue", LedgerDirection.CREDIT,
+                money(q["net_product_value"]), "shelf sale proceeds (platform-owned)"),
+            Leg("transport_payable", LedgerDirection.CREDIT, money(q["transport_charge"]), "transport"),
+            Leg("packing_revenue", LedgerDirection.CREDIT, money(q["packing_fee"]), "packing"),
+            Leg("tax_payable", LedgerDirection.CREDIT, money(q["tax"]), "tax"),
+        ]
+        if q.get("service_fee_payer") == "buyer":
+            legs.append(Leg("platform_revenue", LedgerDirection.CREDIT,
+                            money(q["service_fee"]), "service fee"))
+    else:
+        platform_rev = money(q["service_fee"]) + money(q.get("seller_commission", "0"))
+        legs = [
+            Leg(cash_account, LedgerDirection.DEBIT, buyer_total, debit_memo),
+            Leg("seller_payable", LedgerDirection.CREDIT, money(order.seller_payable), "seller proceeds"),
+            Leg("platform_revenue", LedgerDirection.CREDIT, platform_rev, "service fee + commission"),
+            Leg("transport_payable", LedgerDirection.CREDIT, money(q["transport_charge"]), "transport"),
+            Leg("agent_fee_payable", LedgerDirection.CREDIT, money(q["inspection_fee"]), "inspection"),
+            Leg("packing_revenue", LedgerDirection.CREDIT, money(q["packing_fee"]), "packing"),
+            Leg("tax_payable", LedgerDirection.CREDIT, money(q["tax"]), "tax"),
+        ]
     legs = [l for l in legs if money(l.amount) != money(0)]
     ledger.post(db, txn_group=txn, legs=legs, order_id=order.id, currency=q["currency"])
     db.add(Payment(
