@@ -191,6 +191,13 @@ class Settings(BaseSettings):
     # here yet" instead of snapping to a far-away mandal).
     serviceable_radius_km: float = 30.0
 
+    # Buyer shelf-stock discovery (v2 hub model): show stock from hubs within
+    # ``discovery_radius_base_km``; if none has stock, widen by
+    # ``discovery_radius_step_km`` repeatedly up to ``discovery_radius_max_km``.
+    discovery_radius_base_km: float = 100.0
+    discovery_radius_step_km: float = 50.0
+    discovery_radius_max_km: float = 300.0
+
     # Token lifetime
     token_ttl_seconds: int = 60 * 60 * 24 * 7
     # Short-lived token proving phone ownership between OTP verify and the

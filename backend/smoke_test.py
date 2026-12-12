@@ -2929,6 +2929,75 @@ def run():
     finally:
         _db.close()
 
+    print("\n== Shelf discovery (v2 hub model: nearest-first + radius widening) ==")
+    from app.core.config import settings as _settings
+
+    # Two commodities distinct from the one the shelf-order section used, so these
+    # geo checks aren't perturbed by that leftover stock.
+    _db = SessionLocal()
+    try:
+        _agent_u = _db.scalar(_select(_User).where(_User.phone == "919000000002"))
+        _coms = list(_db.scalars(_select(_Commodity).order_by(_Commodity.id)))
+        _com_near, _com_far = _coms[1], _coms[2]
+
+        def _mk_hub(name, lat, lng):
+            h = _Hub(name=name, status="active", lead_agent_id=_agent_u.id,
+                     latitude=_D(str(lat)), longitude=_D(str(lng)))
+            _db.add(h); _db.flush()
+            return h
+
+        def _mk_stock(hub, com, total=100, reserved=0, status="active"):
+            s = _SI(hub_id=hub.id, commodity_id=com.id, unit="kg", total_qty=_D(str(total)),
+                    reserved_qty=_D(str(reserved)), shelf_price=_D("40"), min_order_qty=_D("0"),
+                    status=status, created_by=_agent_u.id)
+            _db.add(s); _db.flush()
+            return s
+
+        # Origin (17.0, 78.0). A ~= 0 km, B ~= 53 km (both < 100 base radius).
+        _hub_a = _mk_hub("Near Kendra A", 17.0, 78.0)
+        _hub_b = _mk_hub("Near Kendra B", 17.0, 78.5)
+        _mk_stock(_hub_a, _com_near)
+        _mk_stock(_hub_b, _com_near)
+        # An out-of-stock item right at the origin must never surface.
+        _oos = _mk_stock(_hub_a, _com_near, total=10, reserved=10)
+        # Far hub (~212 km) stocks a different commodity — only reachable by widening.
+        _hub_c = _mk_hub("Far Kendra C", 17.0, 80.0)
+        _mk_stock(_hub_c, _com_far)
+        _db.commit()
+        _near_id, _far_id = _com_near.id, _com_far.id
+        _oos_pub, _a_pub, _b_pub, _c_pub = _oos.public_id, _hub_a.public_id, _hub_b.public_id, _hub_c.public_id
+    finally:
+        _db.close()
+
+    _nr = client.get("/api/stock/nearby",
+                     params={"lat": 17.0, "lng": 78.0, "commodity_id": _near_id}, headers=hdr(buyer))
+    check("nearby returns stock near the buyer", _nr.status_code == 200)
+    _body = _nr.json()
+    _hubs = [it["hub_public_id"] for it in _body["items"]]
+    check("both in-radius hubs are returned", _a_pub in _hubs and _b_pub in _hubs)
+    check("results are sorted nearest-first", _hubs[0] == _a_pub)
+    check("the base radius is used when stock is close", _body["radius_km"] == _settings.discovery_radius_base_km)
+    check("every result is within the search radius",
+          all(it["distance_km"] <= _body["radius_km"] for it in _body["items"]))
+    check("out-of-stock items are excluded", _oos_pub not in _hubs)
+    check("each result carries a distance-scaled delivery estimate",
+          all(it.get("est_delivery_hours") and it["est_delivery_hours"] >= 2.0 for it in _body["items"]))
+    check("no mandi/market price leaks into discovery",
+          all("mandi" not in it and "market_price" not in it for it in _body["items"]))
+
+    _fr = client.get("/api/stock/nearby",
+                     params={"lat": 17.0, "lng": 78.0, "commodity_id": _far_id}, headers=hdr(buyer)).json()
+    _far_hubs = [it["hub_public_id"] for it in _fr["items"]]
+    check("radius widens when nothing is in stock nearby",
+          _c_pub in _far_hubs and _fr["radius_km"] > _settings.discovery_radius_base_km)
+
+    _mr = client.get("/api/stock/nearby",
+                     params={"mandal_id": _mandal_id, "commodity_id": _near_id}, headers=hdr(buyer))
+    check("manual location search by mandal resolves an origin", _mr.status_code == 200)
+
+    _no_loc = client.get("/api/stock/nearby", params={"commodity_id": _far_id}, headers=hdr(agent))
+    check("discovery asks for a location when none can be resolved", _no_loc.status_code == 400)
+
     print(f"\n==== {_checks['pass']} passed, {_checks['fail']} failed ====")
     return _checks["fail"] == 0
 
