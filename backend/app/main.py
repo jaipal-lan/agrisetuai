@@ -11,6 +11,7 @@ from app.api import (
     catalog,
     cron,
     dashboard,
+    hubs,
     listings,
     locations,
     logistics,
@@ -90,7 +91,7 @@ for module in (
     auth, locations, catalog, listings, rfqs, offers, orders, agents,
     pricing, admin, prices, lots, media, support, logistics,
     carriers, transport, reviews, payments, dashboard, team, barcode, cron,
-    returns, push, stock, cart,
+    returns, push, stock, cart, hubs,
 ):
     app.include_router(module.router, prefix=API)
 
