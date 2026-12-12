@@ -101,6 +101,10 @@ class StockItem(Base, TimestampMixin):
 
     # Shelf sale price per unit, set by the agent (mandi-guardrailed, admin-capped).
     shelf_price: Mapped[float] = mapped_column(Numeric(12, 2))
+    # Weighted-average procurement cost per unit of the goods on the shelf (the
+    # COGS basis relieved from godown_inventory when a sale settles). Set when
+    # intake goods are stocked; null/0 means no cost basis recorded yet.
+    avg_cost_per_unit: Mapped[float | None] = mapped_column(Numeric(12, 2))
     currency: Mapped[str] = mapped_column(String(8), default="INR")
     # B2B lots may be negotiable; household shelf price is fixed.
     negotiable: Mapped[bool] = mapped_column(Boolean, default=False)

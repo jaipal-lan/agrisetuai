@@ -91,17 +91,26 @@ def accept_and_settle(db: Session, order: Order, *, actor_id: int | None,
     payouts (accrued to clearing accounts; disbursed later by the payout batch). The
     caller is responsible for committing, and must ensure the order is currently in
     DELIVERED_PENDING_ACCEPTANCE."""
+    from app.services.shelf_orders import is_shelf_order, settle_shelf_stock
+
     transition(db, order, S.COMPLETED, actor_id=actor_id, reason_code=reason_code)
 
-    # Release reserved -> sold on the listing(s).
-    for line in order.lines:
-        if line.listing_id:
-            listing = db.get(Listing, line.listing_id, with_for_update=True)
-            if listing:
-                dq = D(line.quantity)
-                listing.reserved_qty = max(D("0"), D(listing.reserved_qty) - dq)
-                listing.sold_qty = D(listing.sold_qty) + dq
-        line.allocation_status = "delivered"
+    shelf = is_shelf_order(order)
+    if shelf:
+        # Hub model: move shelf stock reserved -> sold and relieve godown
+        # inventory at cost (COGS). The platform owns the goods (the farmer was
+        # paid at intake), so there is no seller payout to accrue here.
+        settle_shelf_stock(db, order)
+    else:
+        # Release reserved -> sold on the listing(s).
+        for line in order.lines:
+            if line.listing_id:
+                listing = db.get(Listing, line.listing_id, with_for_update=True)
+                if listing:
+                    dq = D(line.quantity)
+                    listing.reserved_qty = max(D("0"), D(listing.reserved_qty) - dq)
+                    listing.sold_qty = D(listing.sold_qty) + dq
+            line.allocation_status = "delivered"
 
     # Accrue the seller payout: reclassify the seller_payable liability to a clearing
     # account and record a PENDING payout (disbursed later by /admin/payouts/run).
@@ -109,8 +118,9 @@ def accept_and_settle(db: Session, order: Order, *, actor_id: int | None,
     # when its rate is configured >0 (off by default — confirm applicability with a
     # CA before enabling; see the Tax-Compliance-Blueprint). Each tax posts its own
     # payable leg, and the seller receives the net; the ledger stays balanced.
+    # Skipped for shelf orders — the platform is the seller (no external payout).
     payable = money(order.seller_payable or 0)
-    if payable > money(0):
+    if not shelf and payable > money(0):
         idem = f"payout:{order.public_id}"
         if not db.scalar(select(Payout).where(Payout.idempotency_key == idem)):
             from app.core.config import settings

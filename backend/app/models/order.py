@@ -121,6 +121,8 @@ class OrderLine(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     order_id: Mapped[int] = mapped_column(ForeignKey("orders.id"), index=True)
     listing_id: Mapped[int | None] = mapped_column(ForeignKey("listings.id"))
+    # v2 hub model: the shelf item this line draws from (replaces listing_id).
+    stock_item_id: Mapped[int | None] = mapped_column(ForeignKey("stock_items.id"), index=True)
     lot_id: Mapped[int | None] = mapped_column(ForeignKey("lots.id"))
 
     quantity: Mapped[float] = mapped_column(Numeric(14, 3))
