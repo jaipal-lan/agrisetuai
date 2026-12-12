@@ -28,10 +28,21 @@ def upgrade() -> None:
     _drop_col("lots", "source_listing_id")
     _drop_col("quality_cases", "listing_id")
 
-    # 2) Drop the farmer-direct tables (children before parents).
-    for table in ("listing_media", "offer_versions", "rfq_comments",
-                  "offers", "rfqs", "listings"):
-        op.drop_table(table)
+    # 2) Drop the farmer-direct tables. `offers` and `offer_versions` have a
+    #    circular FK (offers.accepted_version_id -> offer_versions, and
+    #    offer_versions.offer_id -> offers), so no drop order satisfies Postgres,
+    #    which enforces FKs on DROP TABLE. Nothing we keep references these six
+    #    tables (the inbound FK columns were dropped in step 1), so on Postgres we
+    #    CASCADE to let it break the cycle. SQLite does not enforce FKs on drop, so
+    #    the plain ordered drop works there.
+    tables = ("listing_media", "offer_versions", "rfq_comments",
+              "offers", "rfqs", "listings")
+    if op.get_bind().dialect.name == "postgresql":
+        for table in tables:
+            op.execute(f'DROP TABLE IF EXISTS "{table}" CASCADE')
+    else:
+        for table in tables:
+            op.drop_table(table)
 
 
 def downgrade() -> None:
