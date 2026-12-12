@@ -41,6 +41,40 @@ def _staffs_hub(db: Session, hub: Hub, user: User) -> bool:
     ) is not None
 
 
+def _hub_json(db: Session, hub: Hub) -> dict:
+    from app.models.location import Mandal
+
+    mandal = db.get(Mandal, hub.mandal_id) if hub.mandal_id else None
+    return {
+        "id": hub.id,
+        "public_id": hub.public_id,
+        "name": hub.name,
+        "mandal_id": hub.mandal_id,
+        "location": mandal.name if mandal else None,
+        "address": hub.address,
+        "status": hub.status,
+        "is_lead": hub.lead_agent_id is not None,
+    }
+
+
+@router.get("/mine")
+def my_hubs(user: User = Depends(require_roles(*_HUB_STAFF)), db: Session = Depends(get_db)):
+    """The godowns this agent operates (lead or listed), driving the agent console.
+    Platform staff (leader/manager/superadmin) see all active hubs."""
+    if user.role in (Role.FIELD_LEADER, Role.FIELD_MANAGER, Role.SUPERADMIN):
+        rows = db.scalars(select(Hub).where(Hub.status == "active").order_by(Hub.id))
+        return [_hub_json(db, h) for h in rows]
+    seen: dict[int, Hub] = {}
+    for h in db.scalars(select(Hub).where(Hub.lead_agent_id == user.id)):
+        seen[h.id] = h
+    for ha in db.scalars(select(HubAgent).where(HubAgent.agent_id == user.id)):
+        if ha.hub_id not in seen:
+            h = db.get(Hub, ha.hub_id)
+            if h is not None:
+                seen[h.id] = h
+    return [_hub_json(db, h) for h in sorted(seen.values(), key=lambda x: x.id)]
+
+
 def _get_hub_for_staff(db: Session, hub_id: int, user: User) -> Hub:
     hub = db.get(Hub, hub_id)
     if hub is None:

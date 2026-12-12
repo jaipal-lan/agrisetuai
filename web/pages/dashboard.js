@@ -28,6 +28,7 @@ const DASH_KEY = {
   "Post a requirement": "da_post_req", "Inspection jobs": "da_inspection_jobs", "Team console": "da_team_console",
   "Admin console": "da_admin_console", "Disputes & refunds": "da_disputes", "Delivery jobs": "da_delivery_jobs", "My earnings": "da_my_earnings",
   "Control tower": "da_control_tower",
+  "Godown console": "da_godown", "My deliveries": "da_my_deliveries",
   "Farmer": "role_farmer", "Household buyer": "role_household", "Business buyer": "role_business",
   "Field agent": "role_field_agent", "Field leader": "role_field_leader", "Field manager": "role_field_manager",
   "Transport partner": "role_transport", "Superadmin": "role_superadmin",
