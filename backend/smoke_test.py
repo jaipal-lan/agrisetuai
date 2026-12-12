@@ -3078,6 +3078,74 @@ def run():
     finally:
         _db.close()
 
+    print("\n== Godown operations (v2 hub model: intake -> stock -> pay) ==")
+    _db = SessionLocal()
+    try:
+        _agent_u = _db.scalar(_select(_User).where(_User.phone == "919000000002"))
+        _farmer_u = _db.scalar(_select(_User).where(_User.phone == "919000000003"))
+        _com = list(_db.scalars(_select(_Commodity).order_by(_Commodity.id)))[7]
+        _oh = _Hub(name="Ops Kendra", status="active", lead_agent_id=_agent_u.id)
+        _db.add(_oh); _db.commit()
+        _ohid, _farmer_id, _com_id = _oh.id, _farmer_u.id, _com.id
+    finally:
+        _db.close()
+
+    _intake_body = {"farmer_id": _farmer_id, "commodity_id": _com_id,
+                    "net_weight": 100, "quality_grade": "A", "procurement_price_per_kg": 25}
+    _ci = client.post(f"/api/hubs/{_ohid}/intakes", json=_intake_body, headers=hdr(agent))
+    check("an agent can record a farmer intake", _ci.status_code == 201)
+    _intake = _ci.json()
+    check("intake computes the procurement total (100kg x Rs.25)",
+          _intake["procurement_total"] == "2500.00")
+    check("a fresh intake starts unpaid", _intake["payment_status"] == "pending")
+    _iid1 = _intake["id"]
+
+    check("a buyer cannot record intakes (role-gated)",
+          client.post(f"/api/hubs/{_ohid}/intakes", json=_intake_body, headers=hdr(buyer)).status_code == 403)
+
+    _st = client.post(f"/api/hubs/intakes/{_iid1}/stock", json={"shelf_price": 40}, headers=hdr(agent))
+    check("stocking a new intake creates a shelf item", _st.status_code == 200)
+    _si = _st.json()["stock_item"]
+    _ohs_stock_id = _si["id"]
+    check("the new shelf item carries intake qty + cost basis (avg cost = Rs.25)",
+          _si["total_qty"] == "100.000" and _si["avg_cost_per_unit"] == "25.00")
+
+    # A second intake of the same commodity+grade appends and reweights the cost.
+    _ci2 = client.post(f"/api/hubs/{_ohid}/intakes",
+                       json={**_intake_body, "net_weight": 50, "procurement_price_per_kg": 31},
+                       headers=hdr(agent)).json()
+    _iid2 = _ci2["id"]
+    _st2 = client.post(f"/api/hubs/intakes/{_iid2}/stock", json={}, headers=hdr(agent)).json()
+    check("a second intake appends to the same shelf item",
+          _st2["stock_item"]["id"] == _ohs_stock_id and _st2["stock_item"]["total_qty"] == "150.000")
+    check("stocking recomputes the weighted-average cost ((100x25+50x31)/150 = 27)",
+          _st2["stock_item"]["avg_cost_per_unit"] == "27.00")
+    check("re-stocking an already-stocked intake is refused",
+          client.post(f"/api/hubs/intakes/{_iid1}/stock", json={}, headers=hdr(agent)).status_code == 409)
+
+    _pz = client.post(f"/api/hubs/intakes/{_iid1}/pay", headers=hdr(agent))
+    check("the agent can approve the farmer's payment", _pz.status_code == 200)
+    check("an approved intake shows payment approved", _pz.json()["payment_status"] == "approved")
+
+    # Manual stock management.
+    _up = client.patch(f"/api/hubs/stock/{_ohs_stock_id}",
+                       json={"shelf_price": 45, "status": "paused"}, headers=hdr(agent))
+    check("the agent can manually update shelf price + pause stock",
+          _up.status_code == 200 and _up.json()["shelf_price"] == "45.00" and _up.json()["status"] == "paused")
+    check("a recount below committed stock is refused",
+          client.patch(f"/api/hubs/stock/{_ohs_stock_id}", json={"set_total_qty": -1},
+                       headers=hdr(agent)).status_code == 409)
+
+    _fi = client.get("/api/hubs/farmer-intakes", headers=hdr(farmer))
+    check("a farmer sees their handed-over goods", _fi.status_code == 200)
+    _fij = _fi.json()
+    check("the farmer view shows the agent who received the goods",
+          all(it.get("agent_name") for it in _fij["items"]) and _fij["count"] >= 2)
+    check("the farmer view totals what is still owed (both intakes unpaid = 4050)",
+          _fij["pending_amount"] == "4050.00")
+    check("an agent cannot open the farmer-only view",
+          client.get("/api/hubs/farmer-intakes", headers=hdr(agent)).status_code == 403)
+
     print(f"\n==== {_checks['pass']} passed, {_checks['fail']} failed ====")
     return _checks["fail"] == 0
 
