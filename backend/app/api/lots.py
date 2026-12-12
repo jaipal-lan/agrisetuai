@@ -76,7 +76,6 @@ def split_lot(
         child = Lot(
             public_id=gen_lot(),
             parent_lot_id=parent.id,
-            source_listing_id=parent.source_listing_id,
             seller_id=parent.seller_id,
             commodity_id=parent.commodity_id,
             quantity=part,
@@ -138,7 +137,6 @@ def merge_lot(
     combined = Lot(
         public_id=gen_lot(),
         parent_lot_id=a.id,
-        source_listing_id=a.source_listing_id,
         seller_id=a.seller_id,
         commodity_id=a.commodity_id,
         quantity=qty(a.quantity) + qty(b.quantity),
@@ -173,7 +171,6 @@ def merge_lot(
 
 
 class QualityCreate(BaseModel):
-    listing_id: int | None = None
     lot_public_id: str | None = None
     order_id: int | None = None
     layer: str = "camera"
@@ -204,7 +201,6 @@ def quality_case(
     c = QualityCase(
         public_id=quality_id(),
         opener_id=user.id,
-        listing_id=body.listing_id,
         lot_id=lot_id,
         order_id=body.order_id,
         layer=body.layer,

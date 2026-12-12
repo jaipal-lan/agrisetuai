@@ -14,7 +14,7 @@ from app.models.common import InspectionOutcome, LedgerDirection
 from app.models.common import OrderStatus as S
 from app.models.common import ensure_aware, utcnow
 from app.models.finance import Payment, Payout
-from app.models.marketplace import Listing
+from app.models.hub import Hub, StockItem
 from app.models.order import (
     Inspection,
     Lot,
@@ -272,14 +272,14 @@ def get_order(order_id: int, user=Depends(get_current_user), db: Session = Depen
 
 @router.post("/{order_id}/reorder")
 def reorder(order_id: int, user=Depends(get_current_user), db: Session = Depends(get_db)):
-    """Buy the same product again: re-open a negotiation on the source listing at
-    the previous terms. If that lot is gone, fall back to the cheapest active
-    listing of the same commodity, else point the buyer to post an RFQ."""
+    """Buy the same product again from godown shelf stock: find the cheapest
+    active shelf item of the same commodity and open a fresh CONFIRMED order at
+    the previous quantity. If nothing is in stock, tell the buyer to try later."""
     from app.services import recurring
 
     order = _get_order(order_id, db)
     _require_party(order, user, buyer=True)
-    result = recurring.reorder_offer(db, order, user.id)
+    result = recurring.reorder_shelf(db, order, user.id)
     db.commit()
     return result
 
@@ -308,9 +308,6 @@ def set_recurring(order_id: int, body: RecurringBody, user=Depends(get_current_u
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "quantity must be positive.")
     terms = order.accepted_terms or {}
     commodity_id = terms.get("commodity_id")
-    if commodity_id is None and order.lines and order.lines[0].listing_id:
-        lst = db.get(Listing, order.lines[0].listing_id)
-        commodity_id = lst.commodity_id if lst else None
 
     # One standing order per (buyer, source order): upsert.
     ro = db.scalar(select(RecurringOrder).where(
@@ -593,10 +590,12 @@ def buyer_approve(
         # Update reserved stock to the accepted net quantity (never overwrite history: keep original).
         delta = original - accepted
         for line in order.lines:
-            if line.listing_id:
-                listing = db.get(Listing, line.listing_id, with_for_update=True)
-                if listing and delta != D(0):
-                    listing.reserved_qty = max(D("0"), D(listing.reserved_qty) - delta)
+            if line.stock_item_id and delta != D(0):
+                si = db.get(StockItem, line.stock_item_id, with_for_update=True)
+                if si:
+                    # Free the unaccepted remainder back to the shelf (available_qty
+                    # is derived from reserved_qty, so it recovers automatically).
+                    si.reserved_qty = max(D("0"), D(si.reserved_qty) - delta)
             line.accepted_quantity = accepted
             line.quantity = accepted
         terms["original_quantity"] = str(original)
@@ -1004,13 +1003,10 @@ def packing_complete(
     if body and body.packing_video:
         order.packing_video = body.packing_video
     terms = order.accepted_terms
+    commodity_id = terms.get("commodity_id")
     line = order.lines[0] if order.lines else None
-    listing = db.get(Listing, line.listing_id) if line and line.listing_id else None
-
-    commodity_id = (listing.commodity_id if listing else None) or terms.get("commodity_id")
     lot = Lot(
         public_id=gen_lot(),
-        source_listing_id=listing.id if listing else None,
         seller_id=order.seller_id,
         commodity_id=commodity_id,
         quantity=D(terms["quantity"]),
@@ -1238,8 +1234,10 @@ def tracking(order_id: int, user=Depends(get_current_user), db: Session = Depend
         from_mandal_id = fp.mandal_id if fp else None
     if not from_mandal_id and order.lines:
         line0 = order.lines[0]
-        listing0 = db.get(Listing, line0.listing_id) if line0.listing_id else None
-        from_mandal_id = listing0.mandal_id if listing0 else None
+        if line0.stock_item_id:
+            si0 = db.get(StockItem, line0.stock_item_id)
+            hub0 = db.get(Hub, si0.hub_id) if si0 else None
+            from_mandal_id = hub0.mandal_id if hub0 else None
 
     to_mandal_id = terms.get("destination_mandal_id")
     if not to_mandal_id:

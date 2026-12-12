@@ -124,7 +124,6 @@ def create_shelf_order(
         public_id=gen_order_id(),
         buyer_id=buyer.id,
         seller_id=seller_id,
-        offer_id=None,
         status=S.CONFIRMED,
         accepted_terms=accepted_terms,
     )

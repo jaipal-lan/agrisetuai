@@ -19,17 +19,20 @@ export default function Orders() {
   // Farmers buy with the same login, so they reorder too.
   const isBuyer = me && ["farmer", "buyer_household", "buyer_business"].includes(me.role);
 
-  async function reorder(id, commodityId) {
+  async function reorder(id) {
     setMsg(null);
     setErr(null);
     try {
       const r = await api(`/orders/${id}/reorder`, { method: "POST" });
-      if (r.reorderable) {
-        router.push(`/offers?focus=${r.offer_id}`);
-      } else {
-        setMsg(r.reason || "That lot is unavailable — showing other offerings.");
-        if (r.commodity_id) setTimeout(() => router.push(`/product/${r.commodity_id}`), 1000);
+      // Reorder now re-buys from the same godown shelf item (v2 hub model).
+      if (r && r.reorderable === false) {
+        setMsg(r.reason || t("reorder_unavailable"));
+        return;
       }
+      setMsg(t("reorder_placed"));
+      api("/orders").then(setOrders).catch(() => {});
+      const newId = (r && (r.order ? r.order.id : r.order_id)) || null;
+      if (newId) setTimeout(() => router.push(`/order/${newId}`), 800);
     } catch (e) {
       setErr(e.message);
     }
@@ -57,7 +60,7 @@ export default function Orders() {
         <div className="empty">
           <span className="emoji">📦</span>
           <p>{t("orders_empty")}</p>
-          {isBuyer && <Link href="/" className="btn">{t("browse_market")}</Link>}
+          {isBuyer && <Link href="/shop" className="btn">{t("sh_title")}</Link>}
         </div>
       ) : (
         <table>
@@ -81,7 +84,7 @@ export default function Orders() {
                   <Link href={`/order/${o.id}`}>{t("open_arrow")}</Link>
                   {isBuyer && ["completed", "settled", "delivered_pending_acceptance"].includes(o.status) && (
                     <> · <a role="button" style={{ cursor: "pointer" }}
-                           onClick={() => reorder(o.id, o.accepted_terms?.commodity_id)}>{t("reorder")}</a></>
+                           onClick={() => reorder(o.id)}>{t("reorder")}</a></>
                   )}
                 </td>
               </tr>

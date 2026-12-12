@@ -13,12 +13,10 @@ from app.api import (
     dashboard,
     escalations,
     hubs,
-    listings,
     locations,
     logistics,
     lots,
     media,
-    offers,
     orders,
     payments,
     prices,
@@ -26,7 +24,6 @@ from app.api import (
     push,
     returns,
     reviews,
-    rfqs,
     stock,
     support,
     team,
@@ -89,7 +86,7 @@ async def _security_headers(request, call_next):
 
 API = "/api"
 for module in (
-    auth, locations, catalog, listings, rfqs, offers, orders, agents,
+    auth, locations, catalog, orders, agents,
     pricing, admin, prices, lots, media, support, logistics,
     carriers, transport, reviews, payments, dashboard, team, barcode, cron,
     returns, push, stock, cart, hubs, escalations,

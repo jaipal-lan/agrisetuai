@@ -6,9 +6,9 @@ once at the godown, and hold it as shelf ``StockItem`` sold by the kilo. Buyers
 purchase from shelf stock at the nearest hub; the farmer is paid within a week of
 intake (a procurement payable), independent of whether the goods have sold yet.
 
-These tables are additive — they stand alongside the legacy farmer-direct
-``Listing``/``Offer``/``RFQ`` tables during the migration and replace them once
-the cutover PRs land. See the Hub Model Migration Plan.
+These tables are the sole inventory model: the legacy farmer-direct
+``Listing``/``Offer``/``RFQ`` tables have been removed in the hub-model cutover.
+See the Hub Model Migration Plan.
 """
 from datetime import datetime
 

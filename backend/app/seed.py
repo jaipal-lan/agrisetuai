@@ -10,8 +10,8 @@ from app.core.database import SessionLocal, run_migrations
 from app.core.money import D
 from app.core.rbac import Role
 from app.models.catalog import Commodity, GradeSpec, Variety
-from app.models.common import ListingStatus, utcnow
-from app.models.marketplace import Listing, ListingMedia
+from app.models.common import utcnow
+from app.models.hub import Hub, StockItem
 from app.models.location import District, Mandal, State
 from app.models.pricing import PricingRule
 from app.models.user import AgentProfile, BuyerProfile, FarmerProfile, User
@@ -163,11 +163,8 @@ def seed_catalog(db: Session) -> dict:
     return out
 
 
-def seed_listings(db: Session, catalog: dict, mandals: dict) -> int:
-    """A spread of OPEN demo listings across commodities, mandals and farmers —
-    multiple test rows for the marketplace. Idempotent."""
-    import itertools
-
+def _demo_farmers(db: Session, mandals: dict) -> list:
+    """The demo farmers who hand produce to the godown (idempotent)."""
     farmer_defs = [
         ("919000000011", "Sita (Farmer)", "Tenali", "Kolakaluru"),
         ("919000000012", "Ramana (Farmer)", "Mangalagiri", "Nidamarru"),
@@ -186,89 +183,66 @@ def seed_listings(db: Session, catalog: dict, mandals: dict) -> int:
                                  village=village, verification_status="verified"))
         farmers.append((u, m))
     db.flush()
+    return farmers
+
+
+def seed_shelf_stock(db: Session, catalog: dict, mandals: dict) -> int:
+    """Hub-model demo: a Mandal Kendra godown holding shelf ``StockItem`` across
+    commodities, so the buyer storefront (/shop) has stock near a demo location.
+    Idempotent."""
+    _demo_farmers(db, mandals)
+    agent = db.scalar(select(User).where(User.phone == "919000000002"))
+
+    tenali = mandals.get("Tenali")
+    hub = db.scalar(select(Hub).where(Hub.name == "Tenali Mandal Kendra"))
+    if hub is None:
+        hub = Hub(name="Tenali Mandal Kendra",
+                  mandal_id=tenali.id if tenali else None,
+                  address="Mandal Kendra godown, Tenali",
+                  latitude=D("16.243000"), longitude=D("80.640000"),
+                  serviceable_radius_km=D(100),
+                  lead_agent_id=agent.id if agent else None, status="active")
+        db.add(hub)
+        db.flush()
 
     def first(model, cid):
         return db.scalar(select(model).where(model.commodity_id == cid))
 
-    # (commodity name, qty kg, price/kg, claim). Several farmers list the SAME
-    # product so the product page shows multiple offerings from multiple places.
-    listing_defs = [
-        # Paddy — 4 farmers, 4 mandals, different prices (one sold out).
-        ("Paddy", 20000, 22.5, "conventional"),
-        ("Paddy", 15000, 23.0, "conventional"),
-        ("Paddy", 8000, 24.0, "organic"),
-        ("Paddy", 12000, 22.0, "conventional"),
-        # Red Chilli — 3 farmers/places.
-        ("Red Chilli", 6000, 185.0, "conventional"),
-        ("Red Chilli", 3000, 240.0, "organic"),
-        ("Red Chilli", 4500, 178.0, "conventional"),
-        # Turmeric — 3 farmers/places.
-        ("Turmeric", 4000, 92.0, "conventional"),
-        ("Turmeric", 2500, 112.0, "organic"),
-        ("Turmeric", 3200, 98.0, "conventional"),
-        # Toor Dal — 2 farmers/places.
-        ("Toor Dal", 5000, 98.0, "conventional"),
-        ("Toor Dal", 3500, 104.0, "conventional"),
-        # Singles for breadth.
-        ("Black Pepper", 800, 520.0, "conventional"),
-        ("Coriander Seed", 3500, 95.0, "conventional"),
-        ("Cumin Seed", 1200, 290.0, "conventional"),
-        ("Dry Ginger", 1500, 140.0, "conventional"),
-        ("Tamarind", 2000, 85.0, "conventional"),
-        ("Groundnut", 8000, 68.0, "conventional"),
-        ("Green Gram", 4000, 86.0, "conventional"),
-        ("Maize", 10000, 21.0, "conventional"),
+    # (commodity name, shelf qty kg, shelf price/kg, avg procurement cost/kg, grade).
+    stock_defs = [
+        ("Paddy", 20000, 26.0, 22.5, "A"),
+        ("Red Chilli", 6000, 210.0, 185.0, "A"),
+        ("Turmeric", 4000, 108.0, 92.0, "A"),
+        ("Toor Dal", 5000, 112.0, 98.0, "B"),
+        ("Black Pepper", 800, 560.0, 520.0, "A"),
+        ("Coriander Seed", 3500, 110.0, 95.0, "B"),
+        ("Cumin Seed", 1200, 320.0, 290.0, "A"),
+        ("Groundnut", 8000, 78.0, 68.0, "B"),
+        ("Green Gram", 4000, 98.0, 86.0, "A"),
+        ("Maize", 10000, 24.0, 21.0, "B"),
     ]
-    agent = db.scalar(select(User).where(User.phone == "919000000002"))
-    fcycle = itertools.cycle(farmers)
     created = 0
-    for i, (cname, qty, price, claim) in enumerate(listing_defs):
+    for i, (cname, qty, price, cost, grade) in enumerate(stock_defs):
         c = catalog.get(cname)
         if not c:
             continue
-        u, m = next(fcycle)
-        if db.scalar(select(Listing).where(Listing.seller_id == u.id,
-                                           Listing.commodity_id == c.id,
-                                           Listing.asking_price == D(price))):
+        if db.scalar(select(StockItem).where(StockItem.hub_id == hub.id,
+                                             StockItem.commodity_id == c.id)):
             continue
         v = first(Variety, c.id)
         g = first(GradeSpec, c.id)
-        evidence = {"certificate_no": f"NPOP-DEMO-{i}", "scope": "organic"} if claim == "organic" else None
-        # Every fourth listing is sold out, to demonstrate the out-of-stock state.
-        sold_out = (i % 4 == 3)
-        # Most listings are agent-verified at the farm gate (skip every 3rd).
-        verified = (i % 3 != 2)
-        slug = cname.lower().replace(" ", "-")
-        spec = (
-            f"{'Certified/claimed organic. ' if claim == 'organic' else ''}"
-            f"Moisture within {g.attributes.get('max_moisture_pct', 12) if g and g.attributes else 12}%. "
-            "Well dried, cleaned and sorted; machine-filled bags of 25-50 kg; single filling, current season."
-        )
-        lst = Listing(
-            seller_id=u.id, commodity_id=c.id,
+        # One item sold out, to demonstrate the out-of-stock state.
+        sold_out = (i % 5 == 4)
+        db.add(StockItem(
+            hub_id=hub.id, commodity_id=c.id,
             variety_id=v.id if v else None, grade_spec_id=g.id if g else None,
-            total_qty=D(qty), reserved_qty=D(0),
-            sold_qty=D(qty) if sold_out else D(0),
-            min_order_qty=D(round(qty * 0.05, 3)),
-            asking_price=D(price), negotiable=True, claim_status=claim, claim_evidence=evidence,
-            mandal_id=m.id if m else None,
-            status=str(ListingStatus.SOLD_OUT if sold_out else ListingStatus.OPEN),
-            pickup_terms="Farm-gate pickup; bags included.", harvest_year=2026,
-            specifications=spec,
-            agent_verified=verified,
-            verified_by=agent.id if (verified and agent) else None,
-            verified_at=utcnow() if verified else None,
-            verification_note=(
-                "Farm-gate visual check done: representative sample weighed on a calibrated "
-                "scale, moisture spot-checked, grade and cleanliness consistent with the listing."
-            ) if verified else None,
-        )
-        db.add(lst)
-        db.flush()
-        # Attach 3 sample images (placeholders rendered by /media/file/sample/...).
-        for n in range(1, 4):
-            db.add(ListingMedia(listing_id=lst.id, object_key=f"sample/{slug}-{n}.svg",
-                                media_type="image", access_class="public"))
+            quality_grade=grade, unit="kg",
+            total_qty=D(qty), reserved_qty=D(0), sold_qty=D(qty) if sold_out else D(0),
+            min_order_qty=D(round(qty * 0.01, 3)),
+            shelf_price=D(price), avg_cost_per_unit=D(cost), currency="INR",
+            status="out_of_stock" if sold_out else "active",
+            created_by=agent.id if agent else None,
+        ))
         created += 1
     db.flush()
     return created
@@ -407,103 +381,14 @@ def seed_carriers(db: Session) -> int:
     return n
 
 
-def seed_demo_activity(db: Session, catalog: dict, mandals: dict) -> int:
-    """Open offers + RFQs (and a listing for the primary demo farmer) so the
-    role dashboards show real numbers out of the box. Idempotent — skips once
-    any offer exists."""
-    from datetime import timedelta
-
-    from sqlalchemy import func
-
-    from app.models.common import OfferStatus, RFQStatus
-    from app.models.marketplace import Offer, OfferVersion, RFQ
-
-    if db.scalar(select(func.count(Offer.id))):
-        return 0
-
-    buyer = db.scalar(select(User).where(User.phone == "919000000004"))
-    ravi = db.scalar(select(User).where(User.phone == "919000000003"))
-    if not buyer:
-        return 0
-
-    created = 0
-
-    # Give the primary demo farmer (Ravi) an open listing so his seller
-    # dashboard shows an active listing + an incoming negotiation.
-    ravi_listing = None
-    if ravi:
-        paddy = catalog.get("Paddy")
-        ravi_listing = db.scalar(select(Listing).where(Listing.seller_id == ravi.id))
-        if paddy and ravi_listing is None:
-            v = db.scalar(select(Variety).where(Variety.commodity_id == paddy.id))
-            g = db.scalar(select(GradeSpec).where(GradeSpec.commodity_id == paddy.id))
-            tenali = mandals.get("Tenali")
-            ravi_listing = Listing(
-                seller_id=ravi.id, commodity_id=paddy.id,
-                variety_id=v.id if v else None, grade_spec_id=g.id if g else None,
-                total_qty=D(10000), reserved_qty=D(0), sold_qty=D(0),
-                min_order_qty=D(500), asking_price=D(23.5), negotiable=True,
-                claim_status="conventional", mandal_id=tenali.id if tenali else None,
-                status=str(ListingStatus.OPEN), pickup_terms="Farm-gate pickup.",
-                harvest_year=2026, specifications="Well dried, cleaned, 25-50kg bags.",
-                agent_verified=False,
-            )
-            db.add(ravi_listing)
-            db.flush()
-            for n in range(1, 4):
-                db.add(ListingMedia(listing_id=ravi_listing.id, object_key=f"sample/paddy-{n}.svg",
-                                    media_type="image", access_class="public"))
-
-    # Open offers from the demo buyer: one on Ravi's listing, two on others.
-    targets = []
-    if ravi_listing is not None:
-        targets.append(ravi_listing)
-    others = db.scalars(
-        select(Listing).where(Listing.status == "open", Listing.seller_id != buyer.id)
-        .order_by(Listing.id).limit(6)
-    ).all()
-    for lst in others:
-        if ravi_listing is None or lst.id != ravi_listing.id:
-            targets.append(lst)
-        if len(targets) >= 3:
-            break
-
-    exp = utcnow() + timedelta(days=3)
-    for lst in targets[:3]:
-        off = Offer(listing_id=lst.id, buyer_id=buyer.id, seller_id=lst.seller_id,
-                    status=str(OfferStatus.OPEN))
-        db.add(off)
-        db.flush()
-        qty = float(lst.min_order_qty) or 500.0
-        db.add(OfferVersion(
-            offer_id=off.id, version_no=1, proposer_role="buyer", proposer_id=buyer.id,
-            price_per_unit=D(round(float(lst.asking_price) * 0.96, 2)), quantity=D(qty),
-            unit="kg", grade_spec_id=lst.grade_spec_id, expires_at=exp, created_at=utcnow(),
-        ))
-        created += 1
-
-    # A couple of open RFQs so the buyer's "Open requests" is non-zero.
-    for cname, qty, tp in [("Turmeric", 2000, 95.0), ("Groundnut", 5000, 66.0)]:
-        c = catalog.get(cname)
-        if c:
-            db.add(RFQ(buyer_id=buyer.id, commodity_id=c.id, requested_qty=D(qty),
-                       unit="kg", target_price=D(tp), status=str(RFQStatus.OPEN),
-                       inspection_required=True))
-            created += 1
-
-    db.flush()
-    return created
-
-
 def seed_demo_reviews(db: Session, catalog: dict) -> int:
-    """A few buyer reviews of demo farmers so seller ratings are visible at the
-    browse/decision stage (product cards, discovery, product detail). Each review
-    is anchored to a minimal SETTLED demo order (reviews require a delivered order).
-    Idempotent — skips once any review exists."""
+    """A few buyer reviews anchored to minimal SETTLED demo orders of godown shelf
+    stock, so order history and ratings are visible out of the box. Idempotent —
+    skips once any review exists."""
     from sqlalchemy import func
 
     from app.models.common import OrderStatus
-    from app.models.order import Order
+    from app.models.order import Order, OrderLine
     from app.models.review import Review
 
     if db.scalar(select(func.count(Review.id))):
@@ -513,58 +398,57 @@ def seed_demo_reviews(db: Session, catalog: dict) -> int:
     if not buyer:
         return 0
 
-    # Reviewed sellers: distinct demo farmers who have an open listing, spread
-    # across different commodities so several product cards light up.
-    open_listings = db.scalars(
-        select(Listing).where(Listing.status == str(ListingStatus.OPEN),
-                              Listing.seller_id != buyer.id)
-        .order_by(Listing.id)
+    # Review a spread of shelf items (distinct commodities) from the demo hub.
+    items = db.scalars(
+        select(StockItem).where(StockItem.status == "active").order_by(StockItem.id)
     ).all()
-    picks: list[Listing] = []
-    seen_sellers: set[int] = set()
+    picks: list[StockItem] = []
     seen_commodities: set[int] = set()
-    for l in open_listings:
-        if l.seller_id in seen_sellers:
+    for si in items:
+        if si.commodity_id in seen_commodities:
             continue
-        # Prefer variety of commodity, but still allow repeats once we run low.
-        if l.commodity_id in seen_commodities and len(picks) < 4:
-            continue
-        picks.append(l)
-        seen_sellers.add(l.seller_id)
-        seen_commodities.add(l.commodity_id)
+        picks.append(si)
+        seen_commodities.add(si.commodity_id)
         if len(picks) >= 5:
             break
 
     ratings = [
-        (5, "Clean, well-dried grain exactly as described. Smooth pickup."),
+        (5, "Clean, well-dried grain exactly as described. Quick delivery."),
         (4, "Good quality and fair weight. Packaging could be tighter."),
-        (5, "Reliable farmer — second time buying, consistent produce."),
+        (5, "Reliable godown — second time buying, consistent produce."),
         (4, "Quantity matched the order; a little moisture but acceptable."),
-        (5, "Excellent lot, agent-verified and delivered on time."),
+        (5, "Excellent lot, agent-verified at intake and delivered on time."),
     ]
 
+    hub_lead = None
     created = 0
-    for i, l in enumerate(picks):
+    for i, si in enumerate(picks):
         rating, comment = ratings[i % len(ratings)]
-        moq = float(l.min_order_qty) or 500.0
+        hub = db.get(Hub, si.hub_id)
+        seller_id = (hub.lead_agent_id if hub else None) or si.created_by or buyer.id
+        hub_lead = seller_id
+        moq = float(si.min_order_qty) or 100.0
         order = Order(
-            public_id=f"ODREV{l.seller_id}",
+            public_id=f"ODREV{si.id}",
             buyer_id=buyer.id,
-            seller_id=l.seller_id,
+            seller_id=seller_id,
             status=str(OrderStatus.SETTLED),
             accepted_terms={
-                "commodity_id": l.commodity_id,
-                "mandal_id": l.mandal_id,
-                "price_per_unit": float(l.asking_price),
+                "source": "hub",
+                "commodity_id": si.commodity_id,
+                "mandal_id": hub.mandal_id if hub else None,
+                "price_per_unit": float(si.shelf_price),
                 "quantity": moq,
             },
-            buyer_total=D(round(float(l.asking_price) * moq, 2)),
-            seller_payable=D(round(float(l.asking_price) * moq * 0.993, 2)),
+            buyer_total=D(round(float(si.shelf_price) * moq, 2)),
+            seller_payable=D(0),
         )
         db.add(order)
         db.flush()
-        db.add(Review(author_id=buyer.id, order_id=order.id, subject_type="farmer",
-                      subject_id=l.seller_id, rating=rating, comment=comment))
+        db.add(OrderLine(order_id=order.id, stock_item_id=si.id,
+                         quantity=D(moq), unit="kg", price_per_unit=D(si.shelf_price)))
+        db.add(Review(author_id=buyer.id, order_id=order.id, subject_type="hub",
+                      subject_id=seller_id, rating=rating, comment=comment))
         created += 1
 
     db.flush()
@@ -690,17 +574,16 @@ def main() -> None:
         mandals = seed_locations(db)
         catalog = seed_catalog(db)
         users = seed_users(db, mandals)
-        n_listings = seed_listings(db, catalog, mandals)
+        n_stock = seed_shelf_stock(db, catalog, mandals)
         seed_pricing(db)
         n_carriers = seed_carriers(db)
         n_prices = seed_prices(db)
-        n_activity = seed_demo_activity(db, catalog, mandals)
         n_reviews = seed_demo_reviews(db, catalog)
         n_bags = seed_demo_barcodes(db, users)
         db.commit()
         print(f"Seeded locations, catalog ({len(catalog) - 4} commodities), demo users, "
-              f"{n_listings} listings, pricing, {n_carriers} couriers, "
-              f"{n_prices} market prices, {n_activity} demo offers/RFQs, "
+              f"{n_stock} shelf stock items, pricing, {n_carriers} couriers, "
+              f"{n_prices} market prices, "
               f"{n_reviews} demo reviews, {n_bags} demo bags.")
         print(f"Superadmin phone: {settings.superadmin_phone} (dev OTP: {settings.master_otp})")
     finally:

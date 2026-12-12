@@ -821,12 +821,11 @@ def logout(user: User = Depends(get_current_user), db: Session = Depends(get_db)
 @router.get("/me/export")
 def export_my_data(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     """Download a machine-readable copy of the account's own data (DPDP right to
-    access / data portability). Returns profile, addresses, orders, offers,
-    requests, reviews, consents, notifications and payout history for this user —
-    nothing about other people."""
+    access / data portability). Returns profile, addresses, orders, reviews,
+    consents, notifications and payout history for this user — nothing about
+    other people."""
     from app.models.account import SavedAddress
     from app.models.finance import Invoice, Payout, WithdrawalRequest
-    from app.models.marketplace import RFQ, Offer
     from app.models.order import Order
     from app.models.review import Review
 
@@ -842,8 +841,6 @@ def export_my_data(user: User = Depends(get_current_user), db: Session = Depends
         "account": self_user(user),
         "addresses": _rows(select(SavedAddress).where(SavedAddress.user_id == user.id)),
         "orders": _rows(select(Order).where(or_(Order.buyer_id == user.id, Order.seller_id == user.id))),
-        "offers": _rows(select(Offer).where(or_(Offer.buyer_id == user.id, Offer.seller_id == user.id))),
-        "requests": _rows(select(RFQ).where(RFQ.buyer_id == user.id)),
         "reviews": _rows(select(Review).where(Review.author_id == user.id)),
         "consents": _rows(select(ConsentRecord).where(ConsentRecord.user_id == user.id)),
         "notifications": _rows(select(Notification).where(Notification.user_id == user.id)),

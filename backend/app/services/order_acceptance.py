@@ -17,7 +17,7 @@ from app.models.catalog import Commodity
 from app.models.common import LedgerDirection
 from app.models.common import OrderStatus as S
 from app.models.finance import Payout
-from app.models.marketplace import Listing
+from app.models.hub import StockItem
 from app.models.order import Lot, Order, OrderStatusEvent, Shipment
 from app.services import audit, ledger
 from app.services.ledger import Leg
@@ -55,15 +55,18 @@ def window_hours_for_order(db: Session, order: Order) -> int:
     perishable_h = settings.defect_report_window_hours
     staple_h = settings.defect_report_window_hours_staple
 
+    terms = order.accepted_terms or {}
     commodity_ids: set[int] = set()
     for line in order.lines:
         cid = None
-        if line.listing_id:
-            lst = db.get(Listing, line.listing_id)
-            cid = lst.commodity_id if lst else None
+        if line.stock_item_id:
+            si = db.get(StockItem, line.stock_item_id)
+            cid = si.commodity_id if si else None
         if cid is None and line.lot_id:
             lot = db.get(Lot, line.lot_id)
             cid = lot.commodity_id if lot else None
+        if cid is None:
+            cid = terms.get("commodity_id")
         if cid:
             commodity_ids.add(cid)
 
@@ -102,14 +105,8 @@ def accept_and_settle(db: Session, order: Order, *, actor_id: int | None,
         # paid at intake), so there is no seller payout to accrue here.
         settle_shelf_stock(db, order)
     else:
-        # Release reserved -> sold on the listing(s).
+        # No non-shelf source remains; just mark the lines handed over.
         for line in order.lines:
-            if line.listing_id:
-                listing = db.get(Listing, line.listing_id, with_for_update=True)
-                if listing:
-                    dq = D(line.quantity)
-                    listing.reserved_qty = max(D("0"), D(listing.reserved_qty) - dq)
-                    listing.sold_qty = D(listing.sold_qty) + dq
             line.allocation_status = "delivered"
 
     # Accrue the seller payout: reclassify the seller_payable liability to a clearing
